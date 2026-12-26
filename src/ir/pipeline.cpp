@@ -330,7 +330,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (combine_byte_stores(f)) eliminate_dead_code(f), renumber = true;
         if (combine_sincos(f, sincos)) eliminate_dead_code(f), renumber = true;
         renumber |= merge_loop_entries(f, 40);
-        GATED(loops, hoist_loop_invariants(m, f, false, &renumber));
+        GATED(loops, hoist_loop_invariants(m, f, false, &renumber, level >= 3));
         checked_dominance(f, "licm");
         if (GATED(loops, retire_narrow_counters(f))) eliminate_dead_code(f);
         if (renumber) local_value_numbering(m, f);
@@ -420,6 +420,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (GATED(loops, remove_empty_counted_loops(f))) clean();
         if (target_has_x86_vector_ops) canonicalize_constants(f);
         if (target_has_x86_vector_ops && Facts::on) [[unlikely]] Facts::loops_seen(f);
+        if (arch_info.arch == Arch::A64 && has_floats(f) && form_fp_abs(f)) eliminate_dead_code(f);
         u64 isa = isa_of(m.isa, f);
         if (target_vector_bits
             && GATED(loops, vectorize_loops(f, isa & Avx2, m.zmm, fma_of(m.isa, f), m.optimize_size))) {
@@ -481,8 +482,11 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (GATED(loops, reduce_counter_products(f))) eliminate_dead_code(f);
         if (GATED(loops, rotate_simple_loops(f))) {
             simplify(f), simplify_cfg(f), eliminate_dead_code(f);
-            if (arch_info.arch == Arch::A64 && unroll_v2f64_loops(f))
-                simplify(f), local_value_numbering(m, f), simplify_cfg(f), eliminate_dead_code(f);
+            if (arch_info.arch == Arch::A64 && unroll_v2f64_loops(f)) {
+                simplify(f), local_value_numbering(m, f);
+                if (pair_splat_loads(f)) simplify(f), local_value_numbering(m, f);
+                simplify_cfg(f), eliminate_dead_code(f);
+            }
         }
         bool floats = has_floats(f);
         if (target_has_x86_vector_ops && GATED(floats, slp_vectorize_f32x4(m, f)))

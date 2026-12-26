@@ -1936,6 +1936,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
         } else if (lanes && (i->op == Op::FMin || i->op == Op::FMax)) {
             u32 a = F(x, FS0), b = F(i->ops[1], FS1);
             a_.ins(i->op == Op::FMin ? vfminnm(dbl, d, a, b) : vfmaxnm(dbl, d, a, b));
+        } else if (i->op == Op::Select && i->ty == Ty::V2F64) {
+            Cond cc = NE;
+            if (skip_[x->id] == Fold::Fused) cc = compare(x);
+            else a_.ins(cmp_imm(sf_of(x->ty), R(x, S0), 0));
+            a_.ins(csinv(1, S0, ZR, ZR, invert(cc))); // all-1s if cc true, 0 if false
+            u32 a = F(i->ops[1], FS0), b = F(i->ops[2], FS1);
+            a_.ins(vdup_gpr64(FS2, S0));
+            a_.ins(vbsl(FS2, a, b));
+            if (d != FS2) a_.ins(vmov(d, FS2));
         } else if (i->op == Op::VPack && i->ty == Ty::V2F64) {
             u32 a = F(x, FS0), b = F(i->ops[1], FS1);
             if (d == b && d != a) {
@@ -2243,6 +2252,60 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (kind == 5) return ldstp(true, false, 2, r1, r2, rn, off);
             return ldstp(false, false, 2, r1, r2, rn, off);
         };
+        // Anti-dependence breaking: fuse [ldr qA,[x0,#o]; ldr qB,[x1,#o]; fmla v1,qA,qB; ldr qA,[x0,#o+16]; ldr qB,[x1,#o+16]; fmla v2,qA,qB]
+        // into [ldp qA,q29,[x0,#o]; ldp qB,q30,[x1,#o]; fmla v1,qA,qB; fmla v2,q29,q30] using dead scratch regs FS0(29), FS1(30).
+        if (n >= 6) {
+            auto is_vfma = [](u32 w) { return (w & 0xFF60FC00u) == 0x4E60CC00u; }; // fmla.2d / fmls.2d
+            Vec<u32> rw;
+            rw.reserve(n);
+            for (usize k = 0; k < n; ++k) {
+                if (k + 5 < n && is_vfma(ws[k + 2]) && is_vfma(ws[k + 5])) {
+                    MemOp a0 = decode(ws[k]), b0 = decode(ws[k + 1]);
+                    MemOp a1 = decode(ws[k + 3]), b1 = decode(ws[k + 4]);
+                    u32 f1 = ws[k + 2], f2 = ws[k + 5];
+                    u32 d1 = f1 & 31u, n1 = (f1 >> 5) & 31u, m1 = (f1 >> 16) & 31u;
+                    u32 d2 = f2 & 31u, n2 = (f2 >> 5) & 31u, m2 = (f2 >> 16) & 31u;
+                    if (a0.kind == 1 && b0.kind == 1 && a1.kind == 1 && b1.kind == 1
+                        && a0.rn == a1.rn && b0.rn == b1.rn && a0.rt == a1.rt && b0.rt == b1.rt
+                        && a0.rt != b0.rt && a0.rt < 29 && b0.rt < 29 && d1 < 29 && d2 < 29
+                        && d1 != a0.rt && d1 != b0.rt && d2 != a0.rt && d2 != b0.rt
+                        && ((n1 == a0.rt && m1 == b0.rt) || (n1 == b0.rt && m1 == a0.rt))
+                        && ((n2 == a0.rt && m2 == b0.rt) || (n2 == b0.rt && m2 == a0.rt))
+                        && (a1.off == a0.off + 16 || a0.off == a1.off + 16) && min(a0.off, a1.off) <= 63 * 16
+                        && (b1.off == b0.off + 16 || b0.off == b1.off + 16) && min(b0.off, b1.off) <= 63 * 16) {
+                        u8 ra1 = a0.off < a1.off ? a0.rt : u8(FS0), ra2 = a0.off < a1.off ? u8(FS0) : a0.rt;
+                        u8 rb1 = b0.off < b1.off ? b0.rt : u8(FS1), rb2 = b0.off < b1.off ? u8(FS1) : b0.rt;
+                        rw.push_back(ldstp_q(true, 2, ra1, ra2, a0.rn, min(a0.off, a1.off)));
+                        rw.push_back(ldstp_q(true, 2, rb1, rb2, b0.rn, min(b0.off, b1.off)));
+                        rw.push_back(f1);
+                        u32 nn2 = (n2 == a0.rt) ? FS0 : FS1;
+                        u32 nm2 = (m2 == a0.rt) ? FS0 : FS1;
+                        rw.push_back((f2 & ~(31u << 5) & ~(31u << 16)) | (nn2 << 5) | (nm2 << 16));
+                        // Preserve qA/qB final values? Only if k+6 doesn't overwrite them — wait:
+                        // qA/qB are still live ONLY if another instruction after k+5 reads them!
+                        // Check if k+6..n reads qA or qB before overwriting: if safe, emit; else fallback!
+                        bool live_after = false;
+                        // Conservative: only safe if k+6 overwrites BOTH a0.rt and b0.rt with ldr q, OR we check!
+                        if (k + 7 < n) {
+                            MemOp na = decode(ws[k + 6]), nb = decode(ws[k + 7]);
+                            live_after = !(na.kind == 1 && nb.kind == 1
+                                           && ((na.rt == a0.rt && nb.rt == b0.rt) || (na.rt == b0.rt && nb.rt == a0.rt)));
+                        } else {
+                            // End of run: qA/qB may still be live after run; emit only if we copy FS0->qA, FS1->qB or skip
+                            live_after = true;
+                        }
+                        if (!live_after) {
+                            k += 5;
+                            continue;
+                        }
+                        rw.resize(rw.size() - 4);
+                    }
+                }
+                rw.push_back(ws[k]);
+            }
+            ws = std::move(rw);
+            n = ws.size();
+        }
         Vec<u8> used(n, 0);
         Vec<u32> out;
         out.reserve(n);
@@ -2289,9 +2352,161 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 out.push_back(ws[k]);
             }
         }
-        if (out.size() < n) {
-            std::memcpy(a_.code.data() + from, out.data(), out.size() * 4);
-            a_.code.resize(from + out.size() * 4);
+        // H1: Fuse ldp/stp [rn, #0] + add rn, rn, #imm -> post-indexed ldp/stp [rn], #imm
+        Vec<u32> fused;
+        fused.reserve(out.size());
+        for (usize k = 0; k < out.size(); ++k) {
+            u32 w = out[k];
+            if (k + 1 < out.size()) {
+                u32 w2 = out[k + 1];
+                // add xd, xn, #imm12 (sh=0): (w2 & 0xFFC00000) == 0x91000000
+                if ((w2 & 0xFFC00000u) == 0x91000000u) {
+                    u32 ard = w2 & 31u, arn = (w2 >> 5) & 31u, aimm = (w2 >> 10) & 0xFFFu;
+                    if (ard == arn && arn != SP && aimm > 0) {
+                        u32 top = w & 0xFFC00000u;
+                        u32 rn = (w >> 5) & 31u, rt = w & 31u, rt2 = (w >> 10) & 31u;
+                        u32 imm7 = (w >> 15) & 0x7Fu;
+                        if (rn == arn && imm7 == 0) {
+                            // signed-offset ldp/stp: mode bits [24:23] == 10 (0x01000000), post-index == 01 (0x00800000)
+                            bool is_q = (top == 0xAD400000u || top == 0xAD000000u);
+                            bool is_d = (top == 0x6D400000u || top == 0x6D000000u);
+                            bool is_x = (top == 0xA9400000u || top == 0xA9000000u);
+                            if (is_q && (aimm % 16 == 0) && aimm <= 63 * 16) {
+                                fused.push_back((w & ~0x01BF8000u) | 0x00800000u | ((aimm / 16) << 15));
+                                ++k;
+                                continue;
+                            }
+                            if ((is_d || (is_x && (top == 0xA9000000u || (rt != rn && rt2 != rn))))
+                                && (aimm % 8 == 0) && aimm <= 63 * 8) {
+                                fused.push_back((w & ~0x01BF8000u) | 0x00800000u | ((aimm / 8) << 15));
+                                ++k;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            fused.push_back(w);
+        }
+        // H2: Apple Silicon 4-wide FP + 3-wide Load straight-line instruction scheduler
+        usize fn = fused.size();
+        if (fn >= 4 && fn <= 96) {
+            struct Info {
+                u32 rg = 0, wg = 0, rv = 0, wv = 0;
+                u8 cls = 0; // 0=barrier, 1=load, 2=alu, 3=fp, 4=store
+                u8 vd = 32;
+            };
+            auto bit = [](u32 r) -> u32 { return r < 31 ? (1u << r) : 0u; };
+            auto vbitm = [](u32 r) -> u32 { return 1u << (r & 31u); };
+            auto classify = [&](u32 w) -> Info {
+                Info x;
+                u32 top = w & 0xFFC00000u;
+                // ldr/str q/d/x unsigned imm12
+                if (top == 0x3DC00000u || top == 0xFD400000u) {
+                    x.cls = 1; x.rg = bit((w >> 5) & 31u); x.wv = vbitm(w & 31u); x.vd = u8(w & 31u); return x;
+                }
+                if (top == 0x3D800000u || top == 0xFD000000u) {
+                    x.cls = 4; x.rg = bit((w >> 5) & 31u); x.rv = vbitm(w & 31u); return x;
+                }
+                if (top == 0xF9400000u) {
+                    x.cls = 1; x.rg = bit((w >> 5) & 31u); x.wg = bit(w & 31u); return x;
+                }
+                if (top == 0xF9000000u) {
+                    x.cls = 4; x.rg = bit((w >> 5) & 31u) | bit(w & 31u); return x;
+                }
+                // ldr q/d reg-offset [rn, rm, lsl #s]: (w & 0xFFE00C00) == 0x3CE00800 (q) or 0xFC600800 (d)
+                if ((w & 0xFFE00C00u) == 0x3CE00800u || (w & 0xFFE00C00u) == 0xFC600800u) {
+                    x.cls = 1; x.rg = bit((w >> 5) & 31u) | bit((w >> 16) & 31u); x.wv = vbitm(w & 31u); x.vd = u8(w & 31u); return x;
+                }
+                // ldp/stp q/d/x signed-offset
+                if (top == 0xAD400000u || top == 0x6D400000u) {
+                    x.cls = 1; x.rg = bit((w >> 5) & 31u); x.wv = vbitm(w & 31u) | vbitm((w >> 10) & 31u); return x;
+                }
+                if (top == 0xAD000000u || top == 0x6D000000u) {
+                    x.cls = 4; x.rg = bit((w >> 5) & 31u); x.rv = vbitm(w & 31u) | vbitm((w >> 10) & 31u); return x;
+                }
+                // NEON fmla.2d / fmls.2d / fmul.2d / fadd.2d / fsub.2d / fdiv.2d
+                if ((w & 0xFF60FC00u) == 0x4E60CC00u || (w & 0xFF20FC00u) == 0x4E20D400u
+                    || (w & 0xFF20FC00u) == 0x4EA0D400u || (w & 0xFF20FC00u) == 0x6E20DC00u
+                    || (w & 0xFF20FC00u) == 0x6E20FC00u) {
+                    bool acc = (w & 0xFF60FC00u) == 0x4E60CC00u;
+                    u32 rd = w & 31u, rn = (w >> 5) & 31u, rm = (w >> 16) & 31u;
+                    x.cls = 3; x.rv = vbitm(rn) | vbitm(rm) | (acc ? vbitm(rd) : 0u); x.wv = vbitm(rd); x.vd = u8(rd); return x;
+                }
+                // NEON indexed fmla/fmls/fmul .2d vD, vN, vM[lane]
+                if ((w & 0xFFE0F400u) == 0x4FC01000u || (w & 0xFFE0F400u) == 0x4FC05000u
+                    || (w & 0xFFE0F400u) == 0x4FC09000u) {
+                    bool acc = (w & 0xFFE0F400u) != 0x4FC09000u;
+                    u32 rd = w & 31u, rn = (w >> 5) & 31u, rm = (w >> 16) & 31u;
+                    x.cls = 3; x.rv = vbitm(rn) | vbitm(rm) | (acc ? vbitm(rd) : 0u); x.wv = vbitm(rd); x.vd = u8(rd); return x;
+                }
+                // Scalar fmadd / fmsub (double/single)
+                if ((w & 0xFF200000u) == 0x1F000000u) {
+                    u32 rd = w & 31u, rn = (w >> 5) & 31u, ra = (w >> 10) & 31u, rm = (w >> 16) & 31u;
+                    x.cls = 3; x.rv = vbitm(rn) | vbitm(rm) | vbitm(ra); x.wv = vbitm(rd); x.vd = u8(rd); return x;
+                }
+                // Non-flag-setting add/sub imm (64-bit) & add reg (64-bit) & lsl imm (64-bit ubfm)
+                if ((w & 0xFF800000u) == 0x91000000u || (w & 0xFF800000u) == 0xD1000000u) {
+                    u32 rd = w & 31u, rn = (w >> 5) & 31u;
+                    if (rd != SP && rn != SP) { x.cls = 2; x.rg = bit(rn); x.wg = bit(rd); return x; }
+                }
+                if ((w & 0xFF200000u) == 0x8B000000u) {
+                    u32 rd = w & 31u, rn = (w >> 5) & 31u, rm = (w >> 16) & 31u;
+                    if (rd != SP && rn != SP) { x.cls = 2; x.rg = bit(rn) | bit(rm); x.wg = bit(rd); return x; }
+                }
+                if ((w & 0xFFC00000u) == 0xD3400000u) {
+                    u32 rd = w & 31u, rn = (w >> 5) & 31u;
+                    x.cls = 2; x.rg = bit(rn); x.wg = bit(rd); return x;
+                }
+                return x; // cls == 0 -> barrier
+            };
+            Vec<Info> info(fn);
+            u32 fp_cnt = 0, ld_cnt = 0;
+            for (usize k = 0; k < fn; ++k) {
+                info[k] = classify(fused[k]);
+                fp_cnt += info[k].cls == 3;
+                ld_cnt += info[k].cls == 1;
+            }
+            if (fp_cnt >= 2 && (ld_cnt >= 2 || fp_cnt >= 4)) {
+                auto clash = [](const Info& a, const Info& b) -> bool {
+                    if (a.cls == 0 || b.cls == 0) return true;
+                    if ((a.wg & (b.rg | b.wg)) || (b.wg & a.rg)) return true;
+                    if ((a.wv & (b.rv | b.wv)) || (b.wv & a.rv)) return true;
+                    if ((a.cls == 4 && (b.cls == 1 || b.cls == 4)) || (b.cls == 4 && a.cls == 1)) return true;
+                    return false;
+                };
+                Vec<u32> sched;
+                sched.reserve(fn);
+                Vec<u8> done_i(fn, 0);
+                u8 last_vd = 32;
+                for (usize step = 0; step < fn; ++step) {
+                    usize best = fn;
+                    int best_score = -1000;
+                    for (usize k = 0; k < fn; ++k) {
+                        if (done_i[k]) continue;
+                        bool ready = true;
+                        for (usize p = 0; p < k; ++p)
+                            if (!done_i[p] && clash(info[p], info[k])) { ready = false; break; }
+                        if (!ready) continue;
+                        int sc = 0;
+                        u8 c = info[k].cls;
+                        if (c == 1) sc = 30;                                     // hoist loads
+                        else if (c == 3) sc = (info[k].vd != last_vd) ? 25 : 15; // interleave FP chains
+                        else if (c == 2) sc = 20;                                // address/ALU
+                        else if (c == 4) sc = 5;                                 // sink stores
+                        else sc = 10;                                            // barrier
+                        if (sc > best_score) { best_score = sc; best = k; }
+                    }
+                    done_i[best] = 1;
+                    sched.push_back(fused[best]);
+                    if (info[best].cls == 3) last_vd = info[best].vd;
+                }
+                fused = std::move(sched);
+            }
+        }
+        if (fused.size() != n || std::memcmp(a_.code.data() + from, fused.data(), n * 4) != 0) {
+            std::memcpy(a_.code.data() + from, fused.data(), fused.size() * 4);
+            a_.code.resize(from + fused.size() * 4);
         }
     }
     void emit() {

@@ -526,6 +526,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         Inst* add;
         Inst* upd;
         Inst* x;
+        Op op = Op::FAdd;
     };
     Vec<Sum> sums_;
     bool sum_part(const Inst* i) const {
@@ -536,10 +537,12 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
     bool match_sum(Inst* phi, Block* b, const CountedLoop& c) {
         Inst* u = phi->ops[c.back_idx];
         Inst* a = f32_ && u->op == Op::FRound32 ? u->ops[0] : u;
-        if (arms_.arm || zmm_ || phi->ty != Ty::F64 || u->block != b || a->block != b || a->op != Op::FAdd
+        bool ok_op = a->op == Op::FAdd
+            || (!target_has_x86_vector_ops && !f32_ && (a->op == Op::FMax || a->op == Op::FMin));
+        if (arms_.arm || zmm_ || phi->ty != Ty::F64 || u->block != b || a->block != b || !ok_op
             || (a != u) != f32_ || (a->ops[0] == phi) == (a->ops[1] == phi))
             return false;
-        sums_.push_back({phi, a, u, a->ops[a->ops[0] == phi ? 1 : 0]});
+        sums_.push_back({phi, a, u, a->ops[a->ops[0] == phi ? 1 : 0], a->op});
         return true;
     }
     bool match_counts(Block* b, const CountedLoop& c) {
@@ -645,7 +648,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         uni_loads_.clear(), uni_bases_.clear();
         InstMap<u8> vec(f_), local(f_);
         for (Inst* i : b->insts) local[i] = 1;
-        unroll_ = unroll;
+        unroll_ = (!target_has_x86_vector_ops && !f32 && !arms_.arm) ? 4 : unroll;
         bool carried = false, rmw = false;
         for (Inst* i : b->insts) {
             carried |= i->op == Op::Phi && i != c.iv;
@@ -654,9 +657,10 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         }
         if (rmw && !carried && arch_info.arch != Arch::A64) unroll_ = 1;
         set_lanes(f32);
-        bool short_trip = c.start->is_const() && c.bound->is_const() && const_span(c.start, c.bound) < steps_;
-        if (short_trip && unroll_ > 1) unroll_ = 1, set_lanes(f32);
-        if (short_trip && const_span(c.start, c.bound) < steps_) return false;
+        auto is_short = [&] { return c.start->is_const() && c.bound->is_const() && const_span(c.start, c.bound) < steps_; };
+        if (is_short() && unroll_ > 2) unroll_ = 2, set_lanes(f32);
+        if (is_short() && unroll_ > 1) unroll_ = 1, set_lanes(f32);
+        if (is_short()) return false;
         if (walk_ && c.next->ops[1]->imm != 1 << shift_) return false;
         rev_ = false;
         if (!walk_)
@@ -689,13 +693,14 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 if (abs_piece[i] && uses[i] != 1) return false;
         }
         if constexpr (!target_has_x86_vector_ops)
-            if (rev_ || any_abs || arms_.arm || !counts_.empty() || !sums_.empty()) return false;
+            if (rev_ || any_abs || arms_.arm || !counts_.empty() || (f32 && !sums_.empty())) return false;
         auto vec_or_invariant = [&](Inst* v) {
             return vec[v] || ((!local[v] || is_uni(v)) && v->ty == Ty::F64 && (!f32 || is_float_exact(v)));
         };
         for (Inst* i : b->insts) {
             if (i == c.iv || i == c.next || i == cmp || i == t || arm_of(i) == 4) continue;
             refused_at_ = i;
+            if (sum_part(i)) continue;
             if constexpr (!target_has_x86_vector_ops)
                 if ((i->op != Op::Shl && i->op != Op::Add && i->op != Op::Sub && !(f32 && i->op == Op::FRound32)
                      && !target_vector_op(i->op, f32 ? Ty::V128 : Ty::V2F64, mem))
@@ -821,8 +826,16 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     }
                     vec[i] = 1;
                     continue;
+                case Op::FAbs:
+                    if constexpr (!target_has_x86_vector_ops) {
+                        if (f32 || i->ty != Ty::F64 || !vec[i->ops[0]]) return false;
+                        vec[i] = 1;
+                        continue;
+                    }
+                    return false;
                 case Op::FNeg:
-                    if (!(wide_ || zmm_) || i->ty != Ty::F64 || !vec[i->ops[0]]) return false;
+                    if ((!(wide_ || zmm_) && (target_has_x86_vector_ops || f32)) || i->ty != Ty::F64 || !vec[i->ops[0]])
+                        return false;
                     vec[i] = 1;
                     continue;
                 case Op::FAdd:
@@ -847,7 +860,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         }
         refused_ = "a sum of a value without lanes or of plain loads";
         for (const Sum& k : sums_)
-            if (!vec[k.x] || k.x->op == Op::Load) return false;
+            if (!vec[k.x] || (target_has_x86_vector_ops && k.x->op == Op::Load)) return false;
         refused_ = "nothing stored, counted or summed", refused_at_ = nullptr;
         if (stores_.empty() && counts_.empty() && sums_.empty()) return false;
         refused_ = "a float operation's unrounded value or a mask used where lanes cannot take it";
@@ -985,9 +998,36 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 p->mem = Ty::I64;
                 cacc[k].push_back(p);
             }
+        const bool a64_vsum = !target_has_x86_vector_ops && !f32_;
         Vec<Inst*> sacc, scur;
-        for (const Sum& k : sums_) sacc.push_back(ib_.at_end(v).make(Op::Phi, Ty::F64, {k.phi->ops[c.pre_idx]}));
-        scur = sacc;
+        Vec<Vec<Inst*>> vacc, vcur;
+        if (a64_vsum) {
+            Inst* vzero = nullptr;
+            vacc.resize(sums_.size());
+            vcur.resize(sums_.size());
+            for (usize k = 0; k < sums_.size(); ++k) {
+                Inst* init_v = nullptr;
+                if (sums_[k].op == Op::FAdd) {
+                    if (!vzero) {
+                        Inst* z = IRBuilder(f_).at_index(f_.blocks[0], 0).make(Op::FConst, Ty::F64);
+                        z->fimm = 0.0;
+                        vzero = gb.make(Op::Splat, Ty::V2F64, {z});
+                    }
+                    init_v = vzero;
+                } else {
+                    init_v = gb.make(Op::Splat, Ty::V2F64, {sums_[k].phi->ops[c.pre_idx]});
+                }
+                for (int u = 0; u < unroll_; ++u) {
+                    Inst* p = ib_.at_end(v).make(Op::Phi, Ty::V2F64, {init_v});
+                    vacc[k].push_back(p);
+                    vcur[k].push_back(p);
+                }
+            }
+        } else {
+            for (const Sum& k : sums_) sacc.push_back(ib_.at_end(v).make(Op::Phi, Ty::F64, {k.phi->ops[c.pre_idx]}));
+            scur = sacc;
+        }
+        Vec<Pair<Inst*, Inst*>> deferred_stores;
         ValueMap splats;
         auto vec_of = [&](Inst* x) -> Inst* {
             if (Inst* sp = splats.find(x)) return sp;
@@ -1139,6 +1179,10 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                         ? 0xDF | vop_w | vop_evex | vop_l512 | vop_d512 | vop_x512 | vop_y512
                         : 0x55 | (f32_ ? 3 << vop_prefix_shift : 0) | vop_l256 | vop_d256 | vop_x256 | vop_y256;
                     put(i, x);
+                } else if (i->op == Op::FAbs && !target_has_x86_vector_ops && !f32_) {
+                    put(i, vec(v, Op::FAbs, {get(i->ops[0])}));
+                } else if (i->op == Op::FNeg && !target_has_x86_vector_ops && !f32_) {
+                    put(i, vec(v, Op::FNeg, {get(i->ops[0])}));
                 } else if (i->op == Op::FNeg) {
                     Inst* nz = negative_zero();
                     Inst* x = vec(v, Op::VOp, {get(i->ops[0]), vec_of(nz)});
@@ -1148,7 +1192,9 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     put(i, x);
                 } else if (i->op == Op::Store) {
                     Inst* val = get(i->ops[1]);
-                    vb.store(vt_, addr_of(i->ops[0]), val);
+                    Inst* addr = addr_of(i->ops[0]);
+                    if (!target_has_x86_vector_ops && !arms_.arm && !rev_) deferred_stores.push_back({addr, val});
+                    else vb.store(vt_, addr, val);
                 }
             }
             for (usize k = 0; k < counts_.size(); ++k) {
@@ -1159,6 +1205,10 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             }
             for (usize k = 0; k < sums_.size(); ++k) {
                 Inst* x = get(sums_[k].x);
+                if (a64_vsum) {
+                    vcur[k][u] = vb.make(sums_[k].op, Ty::V2F64, {vcur[k][u], x});
+                    continue;
+                }
                 Inst* halves[2] = {x, nullptr};
                 if (vt_ == Ty::V256) {
                     halves[1] = vb.make(Op::VOp, Ty::V128, {x});
@@ -1184,7 +1234,13 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 }
             }
         }
-        for (usize k = 0; k < sums_.size(); ++k) add_operand(sacc[k], scur[k]);
+        for (auto [addr, val] : deferred_stores) vb.store(vt_, addr, val);
+        if (a64_vsum) {
+            for (usize k = 0; k < sums_.size(); ++k)
+                for (int u = 0; u < unroll_; ++u) add_operand(vacc[k][u], vcur[k][u]);
+        } else {
+            for (usize k = 0; k < sums_.size(); ++k) add_operand(sacc[k], scur[k]);
+        }
         Inst* jv2 = vector_latch(f_, c, g, v, m, jv, walk_ ? steps_ << shift_ : steps_, c.bound, steps_ - 1, walk_);
         Vec<Inst*> upd, folded;
         if (!counts_.empty()) {
@@ -1199,10 +1255,39 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 folded.push_back(r);
             }
         }
-        for (usize k = 0; k < sums_.size(); ++k) upd.push_back(sums_[k].upd), folded.push_back(scur[k]);
+        Vec<Inst*> sres;
+        if (a64_vsum) {
+            for (usize k = 0; k < sums_.size(); ++k) {
+                Op op = sums_[k].op;
+                Inst* r = nullptr;
+                if (unroll_ == 4) {
+                    Inst* r0 = mb.make(op, Ty::V2F64, {vcur[k][0], vcur[k][1]});
+                    Inst* r1 = mb.make(op, Ty::V2F64, {vcur[k][2], vcur[k][3]});
+                    r = mb.make(op, Ty::V2F64, {r0, r1});
+                } else {
+                    r = vcur[k][0];
+                    for (int u = 1; u < unroll_; ++u) r = mb.make(op, Ty::V2F64, {r, vcur[k][u]});
+                }
+                Inst* l0 = mb.make(Op::VLane, Ty::F64, {r});
+                l0->imm = 0;
+                Inst* l1 = mb.make(Op::VLane, Ty::F64, {r});
+                l1->imm = 1;
+                Inst* res = mb.make(op, Ty::F64, {l0, l1});
+                if (op == Op::FAdd) res = mb.make(Op::FAdd, Ty::F64, {sums_[k].phi->ops[c.pre_idx], res});
+                sres.push_back(res);
+                upd.push_back(sums_[k].upd);
+                folded.push_back(res);
+            }
+        } else {
+            for (usize k = 0; k < sums_.size(); ++k) {
+                sres.push_back(scur[k]);
+                upd.push_back(sums_[k].upd);
+                folded.push_back(scur[k]);
+            }
+        }
         continue_scalar(f_, c, g, m, jv2, walk_ ? Op::Ne : Op::Slt, c.bound);
         for (usize k = 0; k < counts_.size(); ++k) add_operand(counts_[k].phi, folded[k]);
-        for (usize k = 0; k < sums_.size(); ++k) add_operand(sums_[k].phi, scur[k]);
+        for (usize k = 0; k < sums_.size(); ++k) add_operand(sums_[k].phi, sres[k]);
         join_exit(f_, c, m, upd, folded);
     }
 };

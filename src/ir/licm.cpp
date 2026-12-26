@@ -337,7 +337,7 @@ static bool matched_elsewhere(Function& f, const Vec<Inst*>& moved) {
     return false;
 }
 
-bool hoist_loop_invariants(const Module& m, Function& f, bool calls_only, bool* renumber) {
+bool hoist_loop_invariants(const Module& m, Function& f, bool calls_only, bool* renumber, bool hoist_fdiv) {
     compute_rpo(f);
     compute_dominators(f);
     if (!any_single_entry_loop(f)) return false;
@@ -479,6 +479,52 @@ bool hoist_loop_invariants(const Module& m, Function& f, bool calls_only, bool* 
             else if (verify_memos() && hoist_all()) [[unlikely]]
                 fatal("internal: hoist_loop_invariants: a second walk of an unchanged loop hoisted");
             if (pre != outside[0] && hoist_into_guard(pre)) changed = rewritten = true;
+            if (hoist_fdiv && !rounding_math && !has_calls()) {
+                Vec<Pair<Inst*, Inst*>> recips;
+                auto get_recip = [&](Inst* d, Ty ty) -> Inst* {
+                    for (auto [k, v] : recips)
+                        if (k == d && v->ty == ty) return v;
+                    Inst* inv = nullptr;
+                    auto at_pre = [&] { return IRBuilder(f).at_index(pre, pre->insts.size() - 1); };
+                    if (ty == Ty::F64 || ty == Ty::F32) {
+                        Inst* one = IRBuilder(f).at_index(f.blocks[0], 0).make(Op::FConst, ty);
+                        one->fimm = 1.0;
+                        inv = at_pre().make(Op::FDiv, ty, {one, d});
+                    } else if (ty == Ty::V2F64 && d->op == Op::Splat && d->ops[0]->ty == Ty::F64) {
+                        Inst* one = IRBuilder(f).at_index(f.blocks[0], 0).make(Op::FConst, Ty::F64);
+                        one->fimm = 1.0;
+                        Inst* s = at_pre().make(Op::FDiv, Ty::F64, {one, d->ops[0]});
+                        inv = at_pre().make(Op::Splat, Ty::V2F64, {s});
+                    } else if (ty == Ty::V2F64) {
+                        Inst* one = IRBuilder(f).at_index(f.blocks[0], 0).make(Op::FConst, Ty::F64);
+                        one->fimm = 1.0;
+                        Inst* v1 = at_pre().make(Op::Splat, Ty::V2F64, {one});
+                        inv = at_pre().make(Op::FDiv, Ty::V2F64, {v1, d});
+                    }
+                    if (inv) recips.push_back({d, inv});
+                    return inv;
+                };
+                for (Block* x : body) {
+                    if (x->cold) continue;
+                    for (Inst* i : x->insts) {
+                        if (i->op != Op::FDiv) continue;
+                        if (i->ty != Ty::F64 && i->ty != Ty::F32 && i->ty != Ty::V2F64) continue;
+                        Inst* num = i->ops[0];
+                        Inst* den = i->ops[1];
+                        if (usize(den->id) < inst_in_loop.size() && inst_in_loop[den->id]) continue;
+                        if (num->op == Op::FConst && num->fimm == 1.0) continue;
+                        if (den->op == Op::FConst) {
+                            double v = std::abs(den->fimm);
+                            if (!std::isfinite(v) || v < 1e-300 || v > 1e300) continue;
+                        }
+                        if (Inst* inv = get_recip(den, i->ty)) {
+                            i->set_op(Op::FMul);
+                            i->ops[1] = inv;
+                            changed = rewritten = true;
+                        }
+                    }
+                }
+            }
         }
         for (Block* x : body) {
             block_in_loop[x->id] = 0;

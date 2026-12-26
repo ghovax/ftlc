@@ -1467,8 +1467,8 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
     constexpr u32 loop_hinted_limit = 200;
     constexpr u32 few_trips_limit = 300;
     constexpr i64 few_trips = 4;
-    constexpr u32 float_leaf_loop_limit = 100;
-    constexpr u32 loop_plain_limit = 100;
+    constexpr u32 float_leaf_loop_limit = 180;
+    constexpr u32 loop_plain_limit = 160;
     constexpr u32 two_site_loop_limit = 250;
     constexpr u32 two_site_caller_cap = 1250;
     constexpr u32 local_array_loop_limit = 1300;
