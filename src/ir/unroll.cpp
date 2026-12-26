@@ -1352,7 +1352,7 @@ int unroll_local_loops(Function& f, i64 max_trip) {
 }
 
 int unroll_nested_constant_loops(Function& f) {
-    if (!has_back_edge(f)) return 0;
+    if (!has_back_edge(f) || f.blocks.size() > 2048) return 0;
     int n = 0;
     while (n < 64 && FullUnroller(f, false, 0, 16).run()) ++n;
     return n;
@@ -1965,7 +1965,7 @@ bool fill_loops_as_memset(Function& f, Function* memset_fn, Function* memmove_fn
 }
 
 int unroll_loops(Function& f, void (*fold_copies)(Function&)) {
-    if (!has_back_edge(f)) return 0;
+    if (!has_back_edge(f) || f.blocks.size() > 2048) return 0;
     bool merged = merge_loop_entries(f);
     bool full = false;
     bool in_nest = false;

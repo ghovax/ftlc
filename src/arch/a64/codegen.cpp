@@ -587,10 +587,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
         chain_.assign(n, false);
         uses_.build(f_);
         alloca_off_.assign(n, 0);
-        auto indexed = [&](const Inst* a) {
-            return optimized_ && any_of(uses_[a->id], [&](const Inst* u) {
+        Vec<i8> idx_cache(n, -1);
+        auto indexed = [&](const Inst* a) -> bool {
+            if (!optimized_) return false;
+            i8& c = idx_cache[a->id];
+            if (c >= 0) return c != 0;
+            c = any_of(uses_[a->id], [&](const Inst* u) {
                 return u->op == Op::Add && u->ty == Ty::I64 && u->ops[0] == a && u->ops[1] != a && u->ops[1]->op != Op::Const;
-            });
+            }) ? 1 : 0;
+            return c != 0;
         };
         auto made_in_place = [&](const Inst* i) {
             return (i->op == Op::Alloca && !indexed(i)) || !i->block
@@ -650,6 +655,17 @@ class FuncGen : public FuncAlloc<FuncGen> {
         auto sole_use = [&](const Inst* v, const Block* b) {
             return v->block == b && uses_[v->id].size() == 1 && skip_[v->id] == Fold::None;
         };
+        Vec<i8> scale_cache(n, -1);
+        auto scales = [&](const Inst* sh) -> bool {
+            i8& c = scale_cache[sh->id];
+            if (c >= 0) return c != 0;
+            c = (sh->op == Op::Shl && sh->ops[1]->op == Op::Const && sh->ops[0] != sh && std::ranges::all_of(uses_[sh->id], [&](const Inst* a) {
+                return a->op == Op::Add && a->ty == Ty::I64 && a->ops[1] == sh && a->ops[0] != sh && !uses_[a->id].empty()
+                    && skip_[a->ops[0]->id] == Fold::None
+                    && std::ranges::all_of(uses_[a->id], [&](Inst* u) { return mem_user(u, a) && i64(access_log2(u)) == sh->ops[1]->imm; });
+            })) ? 1 : 0;
+            return c != 0;
+        };
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
                 if (i->dead || i->op != Op::Add || i->ty != Ty::I64) continue;
@@ -668,13 +684,6 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         fold_reader(i, Fold::Address);
                     continue;
                 }
-                auto scales = [&](const Inst* s) {
-                    return s->op == Op::Shl && s->ops[1]->op == Op::Const && s->ops[0] != s && std::ranges::all_of(uses_[s->id], [&](const Inst* a) {
-                        return a->op == Op::Add && a->ty == Ty::I64 && a->ops[1] == s && a->ops[0] != s && !uses_[a->id].empty()
-                            && skip_[a->ops[0]->id] == Fold::None
-                            && std::ranges::all_of(uses_[a->id], [&](Inst* u) { return mem_user(u, a) && i64(access_log2(u)) == s->ops[1]->imm; });
-                    });
-                };
                 if ((skip_[x->id] != Fold::None && !(skip_[x->id] == Fold::Index && scales(x))) || (base->op == Op::Alloca && skip_[base->id] != Fold::None)) continue;
                 Inst* scaled = scales(x) && (anywhere || sole_use(x, b)) ? x : nullptr;
                 Inst* index = scaled ? x->ops[0] : x;
@@ -2589,7 +2598,7 @@ struct ExecutableState {
 #pragma GCC diagnostic pop
 #endif
 
-Executable::Executable(const CodegenOptions& opts) : opts_(opts), s_(new ExecutableState) {}
+Executable::Executable(const CodegenOptions& opts) : opts_(opts), s_(new ExecutableState) { copies = true; }
 Executable::~Executable() { delete s_; }
 
 void Executable::begin(IR::Module& m) {
@@ -2648,6 +2657,23 @@ void Executable::take(IR::Function& f) {
     auto* code = new FuncCode;
     f.code = code;
     generate(&f, *m_, *code, opts_.optimize);
+}
+
+bool Executable::take_copy(IR::Function& dup, const IR::Function& rep) {
+    const auto* r = static_cast<const FuncCode*>(rep.code);
+    if (!r) return false;
+    auto* c = new FuncCode;
+    c->a = r->a, c->data = r->data, c->calls = r->calls;
+    dup.code = c;
+    return true;
+}
+
+bool Executable::same_code(const IR::Function& a, const IR::Function& b) {
+    const FuncCode &x = *static_cast<const FuncCode*>(a.code), &y = *static_cast<const FuncCode*>(b.code);
+    auto df = [](const DataFix& r) { return std::tuple(r.at, r.kind, r.is_string, r.index, r.addend, r.func); };
+    auto cf = [](const CallFix& c) { return std::tuple(c.at, c.target); };
+    return x.a.code == y.a.code && std::ranges::equal(x.data, y.data, {}, df, df)
+        && std::ranges::equal(x.calls, y.calls, {}, cf, cf);
 }
 
 Executable::CodeFacts Executable::code_facts(const IR::Function& f) {

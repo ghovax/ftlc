@@ -89,14 +89,37 @@ class Pass {
     Vec<Inst*> touched_;
     Vec<Node> nodes_;
     UseLists users_;
+    UnorderedMap<u32, Vec<Inst*>> extra_users_;
     Vec<u8> seed_;
     using Users = UseLists::Range;
-    bool has_users(const Inst* x) {
+    void ensure_users() {
         if (users_.empty()) users_.build(f_);
-        return usize(x->id) + 1 < users_.start.size();
     }
-    Users users(const Inst* x) { return has_users(x) ? users_.of(x) : Users{nullptr, nullptr}; }
-    usize uses(const Inst* x) { return usize(users(x).end() - users(x).begin()); }
+    void add_extra_user(Inst* o, Inst* u) {
+        if (users_.empty()) return;
+        Vec<Inst*>& v = extra_users_[u32(o->id)];
+        if (!contains(v, u)) v.push_back(u);
+    }
+    void record_placed_users() {
+        if (users_.empty()) return;
+        for (const Place& p : placed_)
+            for (Inst* o : p.v->ops) add_extra_user(o, p.v);
+    }
+    template <class F>
+    void for_each_user(const Inst* x, F&& fn) {
+        ensure_users();
+        if (usize(x->id) + 1 < users_.start.size())
+            for (Inst* u : users_.of(x))
+                if (!gone(u) && contains(u->ops, x)) fn(u);
+        if (auto it = extra_users_.find(u32(x->id)); it != extra_users_.end())
+            for (Inst* u : it->second)
+                if (!gone(u) && contains(u->ops, x)) fn(u);
+    }
+    usize uses(const Inst* x) {
+        usize n = 0;
+        for_each_user(x, [&](Inst*) { ++n; });
+        return n;
+    }
     struct Place {
         Block* blk;
         Inst* anchor;
@@ -113,6 +136,18 @@ class Pass {
             if (!pairs_ && b != b_) continue;
             numbered_.insert(numbered_.end(), b->insts.begin(), b->insts.end());
             for (usize k = 0; k < b->insts.size(); ++k) pos_[b->insts[k]->id] = i32(k);
+        }
+    }
+    void number_blocks(const Vec<Block*>& blocks, const Vec<Inst*>& dropped) {
+        if (pos_.size() < usize(f_.next_id)) pos_.resize(usize(f_.next_id), -1);
+        for (Inst* d : dropped)
+            if (usize(d->id) < pos_.size()) pos_[d->id] = -1;
+        for (Block* b : blocks) {
+            for (usize k = 0; k < b->insts.size(); ++k) {
+                Inst* i = b->insts[k];
+                if (pos_[i->id] < 0) numbered_.push_back(i);
+                pos_[i->id] = i32(k);
+            }
         }
     }
     i32 at(const Inst* i) const { return usize(i->id) < pos_.size() ? pos_[i->id] : -1; }
@@ -190,10 +225,12 @@ class Pass {
         return x->op == Op::And && x->ty == Ty::I64 && x->ops[1]->is_const(0xFFFFFFFF);
     }
     bool single_use(Inst* x, Inst* by) {
-        Users us = users(x);
-        for (Inst* u : us)
-            if (u != by) return false;
-        return !us.empty();
+        bool seen = false, other = false;
+        for_each_user(x, [&](Inst* u) {
+            if (u != by) other = true;
+            else seen = true;
+        });
+        return seen && !other;
     }
     int score(Inst* x, Inst* y) const {
         if (x == y) return 3;
@@ -513,10 +550,10 @@ class Pass {
             int node = (m - 1) / 4, lane = (m - 1) % 4;
             const Node& n = nodes_[node];
             bool here = false, other = false;
-            if (!has_users(s)) return false;
-            for (Inst* u : users(s)) {
-                if (member(u) != 0 || gone(u)) continue;
-                if (u->op == Op::Store && seed_[u->id] && u->ops[0] != s) continue;
+            bool ok = true;
+            for_each_user(s, [&](Inst* u) {
+                if (!ok || member(u) != 0) return;
+                if (u->op == Op::Store && seed_[u->id] && u->ops[0] != s) return;
                 if (pairs_ && u->op == Op::Phi) {
                     for (usize k = 0; k < u->ops.size(); ++k)
                         if (u->ops[k] == s) {
@@ -528,11 +565,15 @@ class Pass {
                     other |= u->block->loop_depth >= n.blk->loop_depth;
                 } else {
                     bool phi = n.kind == Node::Phi;
-                    if (u->op == Op::Phi || u->block != n.blk || (!phi && u != sink_ && at(u) <= at(n.anchor))) return false;
+                    if (u->op == Op::Phi || u->block != n.blk || (!phi && u != sink_ && at(u) <= at(n.anchor))) {
+                        ok = false;
+                        return;
+                    }
                     ex.push_back({s, node, lane, u, n.blk, phi ? nullptr : n.anchor, 0, -1});
                     here = true;
                 }
-            }
+            });
+            if (!ok) return false;
             if (pairs_) *cost += here || (other && n.blk->loop_depth > 0) ? 1 + (lane > 0) : 0;
             else if (here) *cost += 1 + (vt_ == Ty::V256 && lane >= 2);
         }
@@ -781,7 +822,10 @@ class Pass {
                 made.push_back({&x, e});
             }
             for (usize k = 0; k < x.user->ops.size(); ++k)
-                if (x.user->ops[k] == x.s && (x.slot < 0 || x.slot == int(k))) set_operand(x.user, k, e);
+                if (x.user->ops[k] == x.s && (x.slot < 0 || x.slot == int(k))) {
+                    set_operand(x.user, k, e);
+                    add_extra_user(e, x.user);
+                }
         }
     }
 
@@ -809,6 +853,7 @@ class Pass {
         b_ = b, lane_ = Ty::F32, st_ = Ty::F64, w_ = 4, vt_ = Ty::V128;
         number();
         users_.start.clear();
+        extra_users_.clear();
         Vec<u32> in_b;
         in_b.assign(usize(f_.next_id), 0);
         for (Inst* i : b->insts)
@@ -892,6 +937,7 @@ class Pass {
             }
             rollback(0, 0);
             users_.start.clear();
+            extra_users_.clear();
             changed = true;
             k += 4;
         }
@@ -938,10 +984,12 @@ class Pass {
             for (Place& p : placed_)
                 if (!contains(blocks, p.blk)) blocks.push_back(p.blk);
             for (Block* x : blocks) rebuild(x, dropped);
+            if (gone_.size() < usize(f_.next_id)) gone_.resize(usize(f_.next_id), 0);
             for (Inst* s : touched_)
                 if (member(s) > 0) gone_[s->id] = 1;
-            number();
-            users_.start.clear();
+            for (Inst* d : dropped) gone_[d->id] = 1;
+            record_placed_users();
+            number_blocks(blocks, dropped);
         }
         if (g) seed_[(*g)[0]->id] = seed_[(*g)[1]->id] = 0;
         rollback(0, 0);
@@ -1017,7 +1065,7 @@ class Pass {
     bool gone(const Inst* i) const { return usize(i->id) < gone_.size() && gone_[i->id]; }
     usize live_uses(const Inst* x) {
         usize n = 0;
-        for (Inst* u : users(x)) n += !gone(u);
+        for_each_user(x, [&](Inst*) { ++n; });
         return n;
     }
 
@@ -1180,11 +1228,13 @@ class Pass {
         for (Place& p : placed_)
             if (!contains(blocks, p.blk)) blocks.push_back(p.blk);
         for (Block* x : blocks) rebuild(x, dropped);
+        if (gone_.size() < usize(f_.next_id)) gone_.resize(usize(f_.next_id), 0);
+        for (Inst* d : dropped) gone_[d->id] = 1;
+        record_placed_users();
         rollback(0, 0);
         for (auto& g : groups)
             for (Inst* x : g) seed_[x->id] = 0;
-        number();
-        if (floats_) users_.start.clear();
+        number_blocks(blocks, dropped);
         return true;
     }
 };

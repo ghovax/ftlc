@@ -315,7 +315,10 @@ static bool inlining_callee(const Function* g) {
 static bool inlining_edge(const Inst* call, const Function* caller = nullptr) {
     const Function* g = call->callee;
     if (call->ops.size() < g->params.size()) return false;
-    if (caller && !g->fnptr_table.empty() && !call->ops[g->dispatch_arg]->is_const()) return false;
+    if (caller && !g->fnptr_table.empty()
+        && (g->dispatch_arg < 0 || usize(g->dispatch_arg) >= call->ops.size() || !call->ops[g->dispatch_arg]
+            || !call->ops[g->dispatch_arg]->is_const()))
+        return false;
     if (caller && g->fnptr_thunk && !caller->fnptr_table.empty()) return false;
     const Vec<Inst*>& in = call->block->insts;
     if (!g->always_inline && in.size() >= 2 && in.back()->op == Op::Unreachable && in[in.size() - 2] == call)
