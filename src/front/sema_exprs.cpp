@@ -275,7 +275,7 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
                 }
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
     }
-    if (packs_varargs(f) && !unevaluated()) args = pack_varargs(std::move(args), ps.size(), loc);
+    if (packs_varargs(f) && !unevaluated() && !(target_os_macos && native_libc && !f->body)) args = pack_varargs(std::move(args), ps.size(), loc);
     if (e->b && !temps_.empty()) {
         note_exc_first();
         usize outer = 0, from = 0;

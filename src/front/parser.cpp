@@ -52,6 +52,7 @@ Program Parser::run() {
             for (auto& [g, off, f] : prog_.weak_inits)
                 if (f == wf) std::memcpy(g->data.data() + off, &id, target_ptr_size);
         }
+    if (!native_libc)
     for (Func* f : prog_.funcs)
         if (!f->body && !f->runtime && !f->link && f->referenced && !f->cls
             && (unit_langs_ ? f->c_linkage == 1 : !cxx()))

@@ -57,6 +57,11 @@ u32 sf_of(Ty t) { return t == Ty::I32 || t == Ty::I16 || t == Ty::I8 ? 0 : 1; }
 u32 dbl_of(Ty t) { return t == Ty::F64 ? 1 : 0; }
 u32 log2_size(Ty t) { return u32(std::countr_zero(ty_size(t))); }
 i32 next_arg(bool fp, u32 (&n)[3]) { return n[fp] < 8 ? i32(n[fp]++) : -1 - i32(n[2]++); }
+i32 next_call_arg(const Inst* c, usize k, bool fp, u32 (&n)[3]) {
+    if (target_os_macos && c->callee && c->callee->undefined && c->callee->variadic && k >= c->callee->fixed_params)
+        return -1 - i32(n[2]++);
+    return next_arg(fp, n);
+}
 
 const RegisterFile& a64_register_file() {
     static const RegisterFile rf = [] {
@@ -183,8 +188,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
             for (usize k = 0; k < i->ops.size() && k < 2; ++k) hint(i->ops[k], result_reg(i->ops[0], k ? i->ops[1] : nullptr));
         if (i->op == Op::Call) {
             u32 n[3] = {};
-            for (Inst* o : i->ops)
-                if (i32 r = next_arg(is_fp(o->ty), n); r >= 0) hint(o, is_fp(o->ty) ? V + r : r);
+            for (usize k = 0; k < i->ops.size(); ++k) {
+                Inst* o = i->ops[k];
+                if (i32 r = next_call_arg(i, k, is_fp(o->ty), n); r >= 0) hint(o, is_fp(o->ty) ? V + r : r);
+            }
         }
     }
     void arg_hints() {
@@ -312,7 +319,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (!k || v[k - 1] != c || !(r->ops.empty() || (r->ops.size() == 1 && r->ops[0] == c))) return false;
         if (target_os_macos && c->callee && c->callee->undefined && c->ty == Ty::I32) return false;
         u32 n[3] = {};
-        for (const Inst* o : c->ops) next_arg(is_fp(o->ty), n);
+        for (usize k = 0; k < c->ops.size(); ++k) next_call_arg(c, k, is_fp(c->ops[k]->ty), n);
         return n[2] == 0;
     }
     void frame_facts() {
@@ -758,7 +765,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (i->dead) continue;
             if (i->op == Op::Call) {
                 u32 n[3] = {};
-                for (Inst* o : i->ops) next_arg(is_fp(o->ty), n);
+                for (usize k = 0; k < i->ops.size(); ++k) next_call_arg(i, k, is_fp(i->ops[k]->ty), n);
                 out_area = max<u64>(out_area, 8 * n[2]);
             }
         }
@@ -1616,9 +1623,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
         save_before_call(i);
         Vec<PMove> moves;
         u32 n[3] = {};
-        for (Inst* o : i->ops) {
+        for (usize k = 0; k < i->ops.size(); ++k) {
+            Inst* o = i->ops[k];
             bool fp = is_fp(o->ty);
-            i32 r = next_arg(fp, n);
+            i32 r = next_call_arg(i, k, fp, n);
             if (r >= 0) {
                 moves.push_back({fp ? V + r : r, loc_of(o), o});
                 continue;
@@ -2583,6 +2591,11 @@ void Executable::begin(IR::Module& m) {
     Function* exit_fn = find_function(m, "__ftl_exit");
     s_->tcb = add_tcb_global(m);
     if constexpr (target_os_macos) {
+        if (native_libc) {
+            a.ins(ldstp(false, false, 3, 29, 30, SP, -48));
+            a.ins(ldstp(false, false, 2, 19, 20, SP, 16));
+            a.ins(ldst_uimm(3, 0, false, 21, SP, 32));
+        }
         for (u32 k = 0; k < 3; ++k) a.ins(mov_reg(1, 19 + k, k));
     } else {
         mov_addr(a, s_->entry.data, T0, s_->tcb, false, false);
@@ -2608,6 +2621,14 @@ void Executable::begin(IR::Module& m) {
         for (u32 k = 0; k < 3; ++k) a.ins(mov_reg(1, k, 19 + k));
     }
     emit_call(s_->entry, m.main);
+    if constexpr (target_os_macos) {
+        if (native_libc) {
+            a.ins(ldst_uimm(3, 1, false, 21, SP, 32));
+            a.ins(ldstp(true, false, 2, 19, 20, SP, 16));
+            a.ins(ldstp(true, false, 1, 29, 30, SP, 48));
+            a.ins(ret());
+        }
+    }
     if (exit_fn) emit_call(s_->entry, exit_fn);
     a.ins(brk0());
 }

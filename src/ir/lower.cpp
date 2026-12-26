@@ -680,7 +680,12 @@ class Lowerer {
                     irf->arg_pieces.push_back(
                         {static_cast<u8>(i), u8(max<u32>(p->align, 8)), rp});
             }
-        if (f->va) irf->params.push_back(Ty::I64);
+        if (target_os_macos && native_libc && !f->body && f->ty->variadic) {
+            irf->variadic = true;
+            irf->fixed_params = u32(f->ty->params.size());
+        } else if (f->va) {
+            irf->params.push_back(Ty::I64);
+        }
         irf->is_runtime = f->runtime;
         irf->c_runtime = f->c_runtime;
         irf->grows = f->runtime && f->name && (f->name == prog_.vec_grow[0] || f->name == prog_.vec_grow[1]);

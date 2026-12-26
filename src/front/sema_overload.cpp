@@ -565,6 +565,14 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
             && !head->declared_inline && tu_defs_.contains(head) && same_signature(head->ty, ty))
             tu_redefinition(head, false, loc);
         if (head->runtime && !in_runtime()) {
+            if (native_libc && head->c_runtime && !is(Tok::LBrace) && !decl_internal_) {
+                StringView n = interner().name(name);
+                bool keep_rt = n.starts_with("__ftl_") || n.starts_with("__builtin_")
+                    || n == "memcpy" || n == "memmove" || n == "memset" || n == "memcmp"
+                    || n == "fma" || n == "fmaf" || n == "sqrt" || n == "sqrtf"
+                    || n == "fabs" || n == "fabsf" || n == "fmin" || n == "fminf" || n == "fmax" || n == "fmaxf";
+                if (!keep_rt) return user_entry(make());
+            }
             if ((!head->body || !is(Tok::LBrace)) && !decl_internal_) {
                 for (Func* f = head; f; f = f->next_overload)
                     if (same_signature(f->ty, ty) && same_type(f->ty->base, ty->base))

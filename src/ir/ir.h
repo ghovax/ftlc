@@ -420,6 +420,8 @@ struct Function {
     i8 allocator = -1;
     bool reachable = false;
     bool avx512_target = false;
+    bool variadic = false;
+    u32 fixed_params = 0;
     u32 decl_line = 0;
     Vec<u8> restrict_params;
     Vec<u32> deref_params;
