@@ -2103,15 +2103,22 @@ bool constant_local_tables(const Module& m, Function& f) {
                 fills.push_back({i, o});
             } else bad[a->id] = 1;
         }
+    Vec<i32> aidx(n, -1);
+    for (usize ai = 0; ai < allocas.size(); ++ai) aidx[allocas[ai]->id] = i32(ai);
+    Vec<Vec<Fill>> fills_by(allocas.size());
+    for (const Fill& fl : fills) {
+        if (fl.st->lifetime) continue;
+        if (Inst* r = rt(fl.st->ops[0]); r && aidx[r->id] >= 0) fills_by[usize(aidx[r->id])].push_back(fl);
+    }
     bool changed = false;
     Vec<u8> image, set;
-    for (Inst* a : allocas) {
+    for (usize ai = 0; ai < allocas.size(); ++ai) {
+        Inst* a = allocas[ai];
         if (bad[a->id] || !var_load[a->id]) continue;
         image.assign(usize(a->imm), 0);
         set.assign(usize(a->imm), 0);
         bool ok = true, any = false;
-        for (const Fill& fl : fills) {
-            if (rt(fl.st->ops[0]) != a || fl.st->lifetime) continue;
+        for (const Fill& fl : fills_by[ai]) {
             const Inst* v = fl.st->ops[1];
             u64 bits = v->op == Op::FConst && fl.st->mem == Ty::F32 ? std::bit_cast<u32>(f32_value(v->fimm))
                                                                     : u64(v->imm);

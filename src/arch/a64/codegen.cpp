@@ -141,6 +141,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
     Inst* tail_ret_ = nullptr;
     bool small_ = false;
     Vec<u32> saved_int_, saved_fp_;
+    Vec<u32> pmr_ws_, pmr_rw_, pmr_out_, pmr_fused_, pmr_sched_;
+    Vec<u8> pmr_used_, pmr_done_;
 
     bool folded(usize id) const { return skip_[id] != Fold::None; }
     template <class F>
@@ -2224,8 +2226,19 @@ class FuncGen : public FuncAlloc<FuncGen> {
     void pair_mem_run(usize from, usize to) {
         if (to < from + 8) return;
         usize n = (to - from) / 4;
-        Vec<u32> ws(n);
-        std::memcpy(ws.data(), a_.code.data() + from, n * 4);
+        const u32* raw = reinterpret_cast<const u32*>(a_.code.data() + from);
+        u32 mem_hint = 0, fp_hint = 0;
+        for (usize k = 0; k < n; ++k) {
+            u32 w = raw[k], top = w & 0xFFC00000u;
+            mem_hint += (top == 0x3DC00000u || top == 0x3D800000u || top == 0xFD400000u || top == 0xFD000000u
+                         || top == 0xF9400000u || top == 0xF9000000u || top == 0xAD400000u || top == 0xAD000000u
+                         || top == 0x6D400000u || top == 0x6D000000u || top == 0xA9400000u || top == 0xA9000000u);
+            fp_hint += ((w & 0x9E000000u) == 0x4E000000u || (w & 0xFF200000u) == 0x1F000000u);
+        }
+        if (mem_hint < 2 && fp_hint < 2) return;
+        Vec<u32>& ws = pmr_ws_;
+        ws.resize(n);
+        std::memcpy(ws.data(), raw, n * 4);
         struct MemOp {
             u8 kind = 0; // 1=ldrq, 2=strq, 3=ldrd, 4=strd, 5=ldrx, 6=strx
             u8 rt = 0, rn = 0;
@@ -2256,8 +2269,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
         // into [ldp qA,q29,[x0,#o]; ldp qB,q30,[x1,#o]; fmla v1,qA,qB; fmla v2,q29,q30] using dead scratch regs FS0(29), FS1(30).
         if (n >= 6) {
             auto is_vfma = [](u32 w) { return (w & 0xFF60FC00u) == 0x4E60CC00u; }; // fmla.2d / fmls.2d
-            Vec<u32> rw;
-            rw.reserve(n);
+            Vec<u32>& rw = pmr_rw_;
+            rw.clear();
             for (usize k = 0; k < n; ++k) {
                 if (k + 5 < n && is_vfma(ws[k + 2]) && is_vfma(ws[k + 5])) {
                     MemOp a0 = decode(ws[k]), b0 = decode(ws[k + 1]);
@@ -2306,9 +2319,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
             ws = std::move(rw);
             n = ws.size();
         }
-        Vec<u8> used(n, 0);
-        Vec<u32> out;
-        out.reserve(n);
+        Vec<u8>& used = pmr_used_;
+        used.assign(n, 0);
+        Vec<u32>& out = pmr_out_;
+        out.clear();
         for (usize k = 0; k < n; ++k) {
             if (used[k]) continue;
             MemOp a = decode(ws[k]);
@@ -2353,8 +2367,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             }
         }
         // H1: Fuse ldp/stp [rn, #0] + add rn, rn, #imm -> post-indexed ldp/stp [rn], #imm
-        Vec<u32> fused;
-        fused.reserve(out.size());
+        Vec<u32>& fused = pmr_fused_;
+        fused.clear();
         for (usize k = 0; k < out.size(); ++k) {
             u32 w = out[k];
             if (k + 1 < out.size()) {
@@ -2440,6 +2454,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     u32 rd = w & 31u, rn = (w >> 5) & 31u, rm = (w >> 16) & 31u;
                     x.cls = 3; x.rv = vbitm(rn) | vbitm(rm) | (acc ? vbitm(rd) : 0u); x.wv = vbitm(rd); x.vd = u8(rd); return x;
                 }
+                // NEON fminnm/fmaxnm .2d and unary fabs/fneg/fsqrt .2d
+                if ((w & 0xFF20FC00u) == 0x4EA0C400u || (w & 0xFF20FC00u) == 0x4E20C400u) {
+                    u32 rd = w & 31u, rn = (w >> 5) & 31u, rm = (w >> 16) & 31u;
+                    x.cls = 3; x.rv = vbitm(rn) | vbitm(rm); x.wv = vbitm(rd); x.vd = u8(rd); return x;
+                }
+                if ((w & 0xBF20FC00u) == 0x4EA0F800u || (w & 0xFF20FC00u) == 0x6EA1F800u) {
+                    u32 rd = w & 31u, rn = (w >> 5) & 31u;
+                    x.cls = 3; x.rv = vbitm(rn); x.wv = vbitm(rd); x.vd = u8(rd); return x;
+                }
                 // Scalar fmadd / fmsub (double/single)
                 if ((w & 0xFF200000u) == 0x1F000000u) {
                     u32 rd = w & 31u, rn = (w >> 5) & 31u, ra = (w >> 10) & 31u, rm = (w >> 16) & 31u;
@@ -2475,9 +2498,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     if ((a.cls == 4 && (b.cls == 1 || b.cls == 4)) || (b.cls == 4 && a.cls == 1)) return true;
                     return false;
                 };
-                Vec<u32> sched;
-                sched.reserve(fn);
-                Vec<u8> done_i(fn, 0);
+                Vec<u32>& sched = pmr_sched_;
+                sched.clear();
+                Vec<u8>& done_i = pmr_done_;
+                done_i.assign(fn, 0);
                 u8 last_vd = 32;
                 for (usize step = 0; step < fn; ++step) {
                     usize best = fn;
@@ -2491,8 +2515,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         int sc = 0;
                         u8 c = info[k].cls;
                         if (c == 1) sc = 30;                                     // hoist loads
+                        else if (c == 2) {
+                            bool feeds_ld = k + 1 < fn && info[k + 1].cls == 1 && (info[k].wg & info[k + 1].rg);
+                            sc = feeds_ld ? 28 : 20;                             // hoist address calc feeding a load
+                        }
                         else if (c == 3) sc = (info[k].vd != last_vd) ? 25 : 15; // interleave FP chains
-                        else if (c == 2) sc = 20;                                // address/ALU
                         else if (c == 4) sc = 5;                                 // sink stores
                         else sc = 10;                                            // barrier
                         if (sc > best_score) { best_score = sc; best = k; }
@@ -2501,7 +2528,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     sched.push_back(fused[best]);
                     if (info[best].cls == 3) last_vd = info[best].vd;
                 }
-                fused = std::move(sched);
+                fused.swap(sched);
             }
         }
         if (fused.size() != n || std::memcmp(a_.code.data() + from, fused.data(), n * 4) != 0) {

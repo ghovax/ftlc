@@ -99,7 +99,7 @@ bool widen_counted_extensions(Function& f);
                 && (op == Op::FFma
                     || (vt == Ty::V2F64
                         && (op == Op::VPack || op == Op::VLane || op == Op::FAbs || op == Op::FNeg || op == Op::FMin
-                            || op == Op::FMax)))));
+                            || op == Op::FMax || op == Op::Select)))));
 }
 bool vectorize_loops(Function& f, bool avx2, bool zmm = false, bool fma = false, bool size = false);
 bool vectorize_byte_row(Function& f, Block* b);

@@ -405,8 +405,10 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
                     simplify(f), fold_constant_branches(f), simplify_cfg(f);
                 }
             }
-            local_value_numbering(m, f);
-            hoist_loop_invariants(m, f);
+            if (f.blocks.size() <= 512) {
+                local_value_numbering(m, f);
+                hoist_loop_invariants(m, f);
+            }
             eliminate_dead_code(f);
             if (if_convert(f, vectors_free(m, f), false, true)) simplify_cfg(f), simplify(f);
         }
@@ -517,7 +519,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (floats) floats = has_floats(f);
         if (GATED(floats, narrow_floats(f))) eliminate_dead_code(f);
         if (GATED(floats, form_fp_abs(f))) eliminate_dead_code(f);
-        if (target_has_x86_vector_ops && (isa_of(m.isa, f) & Avx2)
+        if (((target_has_x86_vector_ops && (isa_of(m.isa, f) & Avx2)) || arch_info.arch == Arch::A64)
             && GATED(floats, if_convert(f, vectors_free(m, f), true)))
             simplify_cfg(f), simplify(f), eliminate_dead_code(f);
         if (form_value_tables(m, f)) simplify(f), eliminate_dead_code(f);

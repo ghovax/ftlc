@@ -1352,7 +1352,7 @@ int unroll_local_loops(Function& f, i64 max_trip) {
 }
 
 int unroll_nested_constant_loops(Function& f) {
-    if (!has_back_edge(f) || f.blocks.size() > 2048) return 0;
+    if (!has_back_edge(f) || f.blocks.size() > 512) return 0;
     int n = 0;
     while (n < 64 && FullUnroller(f, false, 0, 16).run()) ++n;
     return n;
@@ -2030,6 +2030,7 @@ int unroll_loops(Function& f, void (*fold_copies)(Function&)) {
     bool merged = merge_loop_entries(f);
     bool full = false;
     bool in_nest = false;
+    if (f.blocks.size() <= 512)
     for (int k = 0, rounds = 24; k < rounds; ++k) {
         if (k == 23)
             for (Inst* i : insts_of(f))
@@ -2101,7 +2102,7 @@ bool pair_splat_loads(Function& f) {
 
     for (Block* b : f.blocks) {
         usize n = b->insts.size();
-        if (n < 6) continue;
+        if (n < 6 || n > 4096) continue;
         Vec<Entry> run;
         auto flush = [&] {
             if (run.size() < 2) { run.clear(); return; }
