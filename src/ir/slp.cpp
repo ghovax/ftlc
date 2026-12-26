@@ -47,7 +47,7 @@ class Pass {
             lanes_ = 2, lane_ = st_ = Ty::F64, w_ = 8, vt_ = Ty::V2F64;
             number();
             for (Block* b : f_.blocks)
-                for (int budget = 64; budget-- > 0 && (block(b, Ty::F64) || sums(b));) changed = true;
+                for (int budget = 64; budget-- > 0 && (block(b, Ty::F64) || sums(b) || phis(b));) changed = true;
             return changed;
         }
         for (usize bi = 0; bi < f_.blocks.size(); ++bi) {
@@ -510,11 +510,13 @@ class Pass {
                 if (u->op == Op::Store && seed_[u->id] && u->ops[0] != s) continue;
                 if (pairs_ && u->op == Op::Phi) {
                     for (usize k = 0; k < u->ops.size(); ++k)
-                        if (u->ops[k] == s) ex.push_back({s, node, lane, u, u->block->preds[k], nullptr, 2, int(k)});
-                    other = true;
+                        if (u->ops[k] == s) {
+                            ex.push_back({s, node, lane, u, u->block->preds[k], nullptr, 2, int(k)});
+                            other |= u->block->preds[k]->loop_depth >= n.blk->loop_depth;
+                        }
                 } else if (pairs_ && u->block != n.blk) {
                     ex.push_back({s, node, lane, u, u->block, nullptr, 0, -1});
-                    other = true;
+                    other |= u->block->loop_depth >= n.blk->loop_depth;
                 } else {
                     bool phi = n.kind == Node::Phi;
                     if (u->op == Op::Phi || u->block != n.blk || (!phi && u != sink_ && at(u) <= at(n.anchor))) return false;
@@ -929,6 +931,49 @@ class Pass {
         rollback(0, 0);
         return ok;
     }
+    bool phis(Block* b) {
+        if (b->preds.size() != 2 || b == f_.blocks[0]) return false;
+        int latch = dominates(b, b->preds[1]) ? 1 : dominates(b, b->preds[0]) ? 0 : -1;
+        if (latch < 0 || dominates(b, b->preds[1 - latch])) return false;
+        b_ = b;
+        Vec<Inst*> ps;
+        for (Inst* p : b->phis()) {
+            if (p->ty != Ty::F64 || gone(p)) continue;
+            Inst* u = p->ops[latch];
+            if ((u->op == Op::FFma || u->op == Op::FAdd || u->op == Op::FSub || u->op == Op::FMul)
+                && u->ty == Ty::F64 && !gone(u))
+                ps.push_back(p);
+        }
+        if (ps.size() < 2) return false;
+        auto load_of = [](Inst* u, int k) -> Inst* {
+            return usize(k) < u->ops.size() && u->ops[k]->op == Op::Load && u->ops[k]->mem == Ty::F64 ? u->ops[k] : nullptr;
+        };
+        auto pair_adj = [&](Inst* p0, Inst* p1) {
+            Inst *u0 = p0->ops[latch], *u1 = p1->ops[latch];
+            if (u0->op != u1->op || u0->block != u1->block) return false;
+            if (u0->op == Op::FFma && u0->ops[1] == u1->ops[1]) {
+                Inst *a0 = load_of(u0, 0), *a1 = load_of(u1, 0);
+                if (a0 && a1 && adjacent(a0, a1)) return true;
+            }
+            for (int k = 0; k < 2; ++k) {
+                Inst *a0 = load_of(u0, k), *a1 = load_of(u1, k);
+                if (a0 && a1 && adjacent(a0, a1)) return true;
+                if (usize(k) < u0->ops.size() && usize(k) < u1->ops.size()) {
+                    Inst *v0 = u0->ops[k], *v1 = u1->ops[k];
+                    if (v0->op == Op::VLane && v1->op == Op::VLane && v0->ops[0] == v1->ops[0] && v0->imm == 0 && v1->imm == 1)
+                        return true;
+                }
+            }
+            return false;
+        };
+        for (usize i = 0; i < ps.size(); ++i)
+            for (usize j = 0; j < ps.size(); ++j) {
+                if (i == j || !pair_adj(ps[i], ps[j])) continue;
+                Inst* l[4] = {ps[i], ps[j]};
+                if (tree(l, nullptr)) return true;
+            }
+        return false;
+    }
     bool sums(Block* b) {
         b_ = b;
         for (Inst* y : b->insts) {
@@ -1126,13 +1171,14 @@ bool slp_vectorize(const Module& m, Function& f) {
     compute_rpo(f);
     bool seed = false;
     for (Block* b : f.blocks) {
-        int stores = 0;
+        int stores = 0, phis = 0;
         for (Inst* i : b->insts) {
             stores += i->op == Op::Store && i->mem == Ty::F64 && i->ops[1]->ty == Ty::F64;
+            phis += i->op == Op::Phi && i->ty == Ty::F64;
             if (i->op == Op::FAdd && i->ty == Ty::F64)
                 for (Inst* o : i->ops) seed |= o->op == Op::FAdd && o->block == b;
         }
-        seed |= stores >= 2;
+        seed |= stores >= 2 || phis >= 2;
         if (seed) break;
     }
     if (!seed) return false;

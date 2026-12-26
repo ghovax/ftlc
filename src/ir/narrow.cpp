@@ -300,7 +300,7 @@ bool float_phi_webs(Function& f) {
     auto bits_of_double = [](const Inst* v) { return v->op == Op::Bitcast && v->ops[0]->ty == Ty::F64; };
     auto arith = [](const Inst* v) {
         return v->op == Op::FAdd || v->op == Op::FSub || v->op == Op::FMul || v->op == Op::FDiv || v->op == Op::FNeg
-            || v->op == Op::FSqrt || v->op == Op::FMin || v->op == Op::FMax || v->op == Op::FAbs;
+            || v->op == Op::FSqrt || v->op == Op::FMin || v->op == Op::FMax || v->op == Op::FAbs || v->op == Op::FFma;
     };
     auto computed = [&](const Inst* v) { return bits_of_double(v) && arith(v->ops[0]); };
     bool any = false;

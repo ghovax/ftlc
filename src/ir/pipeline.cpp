@@ -398,6 +398,13 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             simplify(f);
             fold_constant_branches(f);
             simplify_cfg(f);
+            if (has_entry_allocas(f)) {
+                if (expand_small_mem_copies(f)) simplify(f);
+                if (sroa(f)) {
+                    if (float_phi_webs(f)) simplify(f), eliminate_dead_code(f);
+                    simplify(f), fold_constant_branches(f), simplify_cfg(f);
+                }
+            }
             local_value_numbering(m, f);
             hoist_loop_invariants(m, f);
             eliminate_dead_code(f);
@@ -469,6 +476,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
                    return i->op == Op::Bitcast && (i->ty == Ty::F64 || i->ty == Ty::F32) && i->ops[0]->op == Op::Load;
                }))
             simplify(f), eliminate_dead_code(f);
+        if (float_phi_webs(f)) simplify(f), eliminate_dead_code(f);
         if ((target_has_x86_vector_ops || arch_info.arch == Arch::A64) && slp_vectorize(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp");
         bool floats = has_floats(f);
         if (target_has_x86_vector_ops && GATED(floats, slp_vectorize_f32x4(m, f)))

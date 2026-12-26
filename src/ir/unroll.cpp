@@ -1097,10 +1097,20 @@ class FullUnroller {
                 return t->op == Op::Add && ((t->ops[1] == iv && t->ops[0]->op == Op::Shl) || (t->ops[0] == iv && t->ops[1]->op == Op::Shl))
                     && t->ops[t->ops[0] == iv]->ops[1]->is_const() && t->ops[t->ops[0] == iv]->ops[1]->imm == 2;
             };
+            auto local_store = [&](const Inst* a) {
+                auto has_alloca = [&](auto&& self, const Inst* p, int d) -> bool {
+                    if (p->op == Op::Alloca) return p->imm <= split_local_max;
+                    if (d >= 4) return false;
+                    if (p->op == Op::Add) return self(self, p->ops[0], d + 1) || self(self, p->ops[1], d + 1);
+                    return false;
+                };
+                return trip <= 8 && has_alloca(has_alloca, a, 0);
+            };
             for (Block* x : body)
                 for (Inst* i : x->insts)
-                    if ((i->op == Op::Store && !(trip <= 4 && i->mem == Ty::I8 && i->ops[0]->op == Op::Add
-                                                 && (field(i->ops[0]->ops[0]) || field(i->ops[0]->ops[1]))))
+                    if ((i->op == Op::Store && !local_store(i->ops[0])
+                         && !(trip <= 4 && i->mem == Ty::I8 && i->ops[0]->op == Op::Add
+                              && (field(i->ops[0]->ops[0]) || field(i->ops[0]->ops[1]))))
                         || i->op == Op::Call || i->op == Op::Syscall || i->op == Op::MemCopy || i->op == Op::VMem)
                         return 0;
         }
@@ -1336,7 +1346,7 @@ int unroll_local_loops(Function& f, i64 max_trip) {
 int unroll_nested_constant_loops(Function& f) {
     if (!has_back_edge(f)) return 0;
     int n = 0;
-    while (n < 8 && FullUnroller(f, false, 0, 16).run()) ++n;
+    while (n < 64 && FullUnroller(f, false, 0, 16).run()) ++n;
     return n;
 }
 
