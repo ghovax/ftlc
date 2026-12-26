@@ -3295,10 +3295,19 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!undefined_uses.empty()) {
         erase_if(undefined_uses, [](const IR::UndefinedUse& u) { return !u.irf->undefined_called; });
 #if defined(FTL_OS_MACOS)
-        if (!undefined_uses.empty() && !opt.assembly && !opt.dylibs.empty()) {
-            for (const IR::UndefinedUse& u : undefined_uses)
-                mod.host_imports[u.irf] = {"*", u.irf->name};
-            undefined_uses.clear();
+        if (!undefined_uses.empty() && !opt.assembly) {
+            bool allow_any = !opt.dylibs.empty();
+            Vec<IR::UndefinedUse> still_undef;
+            for (const IR::UndefinedUse& u : undefined_uses) {
+                if (auto it = prog.asm_names.find(u.fn); it != prog.asm_names.end()) {
+                    mod.host_imports[u.irf] = {"*raw", String(interner().name(it->second))};
+                } else if (allow_any) {
+                    mod.host_imports[u.irf] = {"*", u.irf->name};
+                } else {
+                    still_undef.push_back(u);
+                }
+            }
+            undefined_uses = std::move(still_undef);
         }
 #endif
         if (!undefined_uses.empty() && !opt.assembly) {

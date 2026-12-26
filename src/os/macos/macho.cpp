@@ -163,11 +163,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                 imports.push_back({"_" + r.func->name.substr(target_host_prefixes[0].prefix.size()), 1});
                 continue;
             }
-            if (it->second.first == "*") {
-                usize ord = macos_dylibs.size() == 1
-                    ? usize(find(libraries, StringView(macos_dylibs[0])) - libraries.begin()) + 1
-                    : 0;
-                imports.push_back({"_" + it->second.second, ord});
+            if (it->second.first == "*" || it->second.first == "*raw") {
+                String sym = it->second.first == "*raw" ? it->second.second : "_" + it->second.second;
+                imports.push_back({std::move(sym), 0});
                 continue;
             }
             StringView library =

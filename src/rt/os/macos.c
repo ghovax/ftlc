@@ -475,8 +475,9 @@ __attribute__((noinline)) void __ftl_host_signal(int sig, void* info, void* uc) 
 }
 long __FTL_NR_sigaltstack(long ss, long old, long, long, long, long) {
   struct __ftl_mac_stack s, o;
-  const stack_t* a = (const stack_t*)ss;
-  stack_t* b = (stack_t*)old;
+  struct __ftl_linux_stack { void* ss_sp; int ss_flags; unsigned long ss_size; };
+  const struct __ftl_linux_stack* a = (const struct __ftl_linux_stack*)ss;
+  struct __ftl_linux_stack* b = (struct __ftl_linux_stack*)old;
   if (a) s.sp = a->ss_sp, s.size = a->ss_size, s.flags = a->ss_flags & 2 ? 4 : 0;
   if (__darwin_sigaltstack(a ? &s : 0, &o)) return __ftl_mac_ret(-1);
   if (b) b->ss_sp = o.sp, b->ss_size = o.size, b->ss_flags = o.flags & 4 ? 2 : o.flags & 1;

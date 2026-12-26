@@ -666,6 +666,8 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
                     if (!in_tu_main(loc)) tu_hdr_redeclared_.insert(f);
                     note_fn_view(f, name, loc);
                 }
+                if (!lx_.asm_labels.empty())
+                    if (u32 label = asm_label(name, loc)) prog_.asm_names[f] = label;
                 return f;
             }
         chain = &head->next_overload;
@@ -700,6 +702,7 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
     f->hides_rt = lib_set;
     if (!lx_.asm_labels.empty() || f->extern_c || (unit_langs_ && f->c_linkage == 1)) [[unlikely]] {
         u32 label = asm_label(name, loc);
+        if (label) prog_.asm_names[f] = label;
         if (u32 sym = label ? label : depth() == 0 && !decl_internal_ && (f->extern_c || !cxx()) ? name : 0) {
             auto [it, fresh] = asm_symbol_funcs_.try_emplace(sym, f);
             if (!fresh && !alias_retyped(f->ty, it->second->ty)) asm_same_func_.push_back({f, it->second}), cand_filters_ = true;
