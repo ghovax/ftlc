@@ -131,6 +131,9 @@ struct ImportLibrary {
 };
 #endif
 inline bool windows_gui = false;
+#if defined(FTL_OS_MACOS)
+inline Vec<String> macos_dylibs;
+#endif
 
 struct LinkImage {
     u8* code = nullptr;

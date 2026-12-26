@@ -233,6 +233,9 @@ inline u32 vdup_lane0(u32 dbl, u32 rd, u32 rn) { return (dbl ? 0x4E080400u : 0x4
 inline u32 vdup_byte(u32 rd, u32 rn) { return 0x4E010C00u | rn << 5 | rd; }
 inline u32 vmovi_zero(u32 rd) { return 0x6F00E400u | rd; }
 inline u32 vins_d1(u32 rd, u32 rn) { return 0x4E181C00u | rn << 5 | rd; }
+inline u32 vins_d1_v(u32 rd, u32 rn) { return 0x6E180400u | rn << 5 | rd; }
+inline u32 vdup_d1(u32 rd, u32 rn) { return 0x5E180400u | rn << 5 | rd; }
+inline u32 vfmla(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x4E20CC00u | dbl << 22 | rm << 16 | rn << 5 | rd; }
 inline u32 cnt8b(u32 vd, u32 vn) { return 0x0E205800u | vn << 5 | vd; }
 inline u32 addv8b(u32 vd, u32 vn) { return 0x0E31B800u | vn << 5 | vd; }
 

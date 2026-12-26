@@ -220,6 +220,8 @@ struct Options {
     Vec<String> lib_dirs;
     Vec<String> exports;
     Vec<Pair<usize, String>> libs;
+    Vec<String> dylibs;
+    Vec<String> framework_dirs;
     String dep_file, dep_target;
     String output = Ftl::target_os_windows ? "a.exe" : "a.out";
     Vec<String> include_dirs;
@@ -951,9 +953,24 @@ Options parse_args(int argc, char** argv) {
             (n == 7 ? o.quote_dirs : n == 8 ? o.system_dirs : o.after_dirs)
                 .push_back(a.size() > n ? a.substr(n) : String(argv[++i]));
         }
+        else if (a == "-framework" && i + 1 < argc) {
+#if !defined(FTL_OS_MACOS)
+            option_error("'-framework': macOS frameworks are only supported on macOS");
+#endif
+            o.dylibs.push_back(argv[++i]);
+        }
+        else if (a.starts_with("-F") && (a.size() > 2 || i + 1 < argc)) {
+            o.framework_dirs.push_back(a.size() > 2 ? a.substr(2) : String(argv[++i]));
+        }
         else if (a.starts_with("-Wl,") || a.starts_with("-Wa,")) {
             for (usize at = 4, e, v; a[2] == 'l' && at < a.size(); at = e + 1) {
                 e = min(a.find(',', at), a.size()), v = at + 2;
+                if (a.compare(at, e - at, "-framework") == 0 && e < a.size()) {
+                    usize ns = e + 1;
+                    e = min(a.find(',', ns), a.size());
+                    if (e > ns) o.dylibs.push_back(a.substr(ns, e - ns));
+                    continue;
+                }
                 if (e == v && e < a.size()) v = e + 1, e = min(a.find(',', v), a.size());
                 if (e > v && a.compare(at, 2, "-l") == 0) o.libs.push_back({o.inputs.size(), a.substr(v, e - v)});
                 if (e > v && a.compare(at, 2, "-L") == 0) o.lib_dirs.push_back(a.substr(v, e - v));
@@ -1236,9 +1253,27 @@ Options parse_args(int argc, char** argv) {
         if (!Ftl::target_is_x64 && (o.input_langs[k] >= Options::Lang::Asm || (by_ext && asm_extension(base))))
             Ftl::fatal("'%s': assembly source files are supported on x86-64 only (this ftlc targets %s)", o.inputs[k],
                        Ftl::target_name().c_str());
+#if defined(FTL_OS_MACOS)
+        if (by_ext && base.ends_with(".dylib")) {
+            o.dylibs.push_back(o.inputs[k]);
+            o.inputs.erase(o.inputs.begin() + k);
+            o.input_langs.erase(o.input_langs.begin() + k);
+            --k;
+            continue;
+        }
+#endif
         if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib")))
             Ftl::fatal("'%s': FTLC does not support shared libraries", o.inputs[k]);
     }
+#if defined(FTL_OS_MACOS)
+    for (String& d : o.dylibs) {
+        if (d.contains('/')) continue;
+        for (const String& fd : o.framework_dirs) {
+            String p = fd + "/" + d + ".framework/" + d;
+            if (file_exists(p)) { d = std::move(p); break; }
+        }
+    }
+#endif
     for (const String* out : {&o.output, &o.dep_file, &o.facts})
         if (struct stat os{}; (out != &o.output || o.output_set) && *out != "-" && !out->empty()
                               && stat(out->c_str(), &os) == 0 && !S_ISCHR(os.st_mode))
@@ -3259,6 +3294,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (diag_errors()) diag_finish();
     if (!undefined_uses.empty()) {
         erase_if(undefined_uses, [](const IR::UndefinedUse& u) { return !u.irf->undefined_called; });
+#if defined(FTL_OS_MACOS)
+        if (!undefined_uses.empty() && !opt.assembly && !opt.dylibs.empty()) {
+            for (const IR::UndefinedUse& u : undefined_uses)
+                mod.host_imports[u.irf] = {"*", u.irf->name};
+            undefined_uses.clear();
+        }
+#endif
         if (!undefined_uses.empty() && !opt.assembly) {
             link_again(prog, undefined_uses);
             IR::report_undefined(prog, undefined_uses, lo.units);
@@ -3310,6 +3352,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (cache_session) cache_session->inputs_done();
     String exe_bytes;
     if (cache_session) Ftl::output_copy = &exe_bytes;
+#if defined(FTL_OS_MACOS)
+    Ftl::Backend::macos_dylibs = opt.dylibs;
+#endif
     exe.write(opt.output.c_str());
     Ftl::output_copy = nullptr;
     if (cache_session) cache_session->wrote('x', opt.output, exe_bytes);
@@ -3742,6 +3787,19 @@ int compile_main(Options& opt) {
                 lib_paths[l] = std::move(p);
                 break;
             }
+#if defined(FTL_OS_MACOS)
+        if (lib_paths[l].empty() && !runtime_library(name)) {
+            Vec<String> ddirs = opt.lib_dirs;
+            for (const char* def : {"/opt/homebrew/lib", "/usr/local/lib", "/usr/lib"}) ddirs.push_back(def);
+            String base = name.starts_with(':') ? name.substr(1) : "lib" + name + ".dylib";
+            for (const String& dir : ddirs)
+                if (String p = dir + "/" + base; file_exists(p)) {
+                    opt.dylibs.push_back(p);
+                    lib_paths[l] = std::move(p);
+                    break;
+                }
+        }
+#endif
         if (lib_paths[l].empty() && !runtime_library(name))
             Ftl::fatal(
                 "-l%s: FTLC does not link prebuilt libraries (it builds a program and its dependencies from source): "

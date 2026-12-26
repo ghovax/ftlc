@@ -1027,8 +1027,8 @@ struct Preprocessor {
     usize i = 0;
     u32 sym_va_args, sym_line, sym_file, sym_defined;
     enum { BCounter, BDate, BTime, BAssert, BHasCAttr, BHasCppAttr, BPragma, BHasAttr, BBaseFile, BIncludeLevel,
-           BHasBuiltin };
-    u32 builtin_syms[BHasBuiltin + 1];
+           BHasBuiltin, BHasFeature, BHasExtension };
+    u32 builtin_syms[BHasExtension + 1];
     static i64 include_level(u32 at) {
         const Vec<LineMapEntry>* map = lex_options.line_map;
         const char* df = diag_file();
@@ -1123,10 +1123,11 @@ struct Preprocessor {
             }
         }
         kw_macros = macros.contains(kw_marker);
-        for (usize k = 0; k <= BHasBuiltin; ++k) {
+        for (usize k = 0; k <= BHasExtension; ++k) {
             static const char* const names[] = {"__COUNTER__", "__DATE__", "__TIME__", "assert", "__has_c_attribute",
                                                 "__has_cpp_attribute", "_Pragma", "__has_attribute", "__BASE_FILE__",
-                                                "__INCLUDE_LEVEL__", "__has_builtin"};
+                                                "__INCLUDE_LEVEL__", "__has_builtin", "__has_feature",
+                                                "__has_extension"};
             builtin_syms[k] = interner().intern(names[k]);
         }
         if (in.size() > macros.size()) {
@@ -3118,7 +3119,8 @@ struct Preprocessor {
         if (!needs_expansion_check(t.sym)) return false;
         if (t.kind == Tok::Ident && (t.suffix & SufPainted)) return false;
         if ((t.sym == builtin_syms[BHasCAttr] || t.sym == builtin_syms[BHasCppAttr] || t.sym == builtin_syms[BHasAttr]
-             || t.sym == builtin_syms[BHasBuiltin])
+             || t.sym == builtin_syms[BHasBuiltin] || t.sym == builtin_syms[BHasFeature]
+             || t.sym == builtin_syms[BHasExtension])
             && t.kind == Tok::Ident && k + 3 < seq.size()
             && seq[k + 1].kind == Tok::LParen && (seq[k + 2].kind == Tok::Ident || is_keyword(seq[k + 2].kind))) {
             String arg(interner().name(name_sym(seq[k + 2])));
@@ -3128,7 +3130,8 @@ struct Preprocessor {
             if (seq[e].kind == Tok::RParen) {
                 Token v = t;
                 v.kind = Tok::IntLit;
-                v.suffix = SufLong;
+                v.suffix = 0;
+                v.spelling = 0;
                 v.ival = query_value(interner().name(t.sym), arg, false);
                 dst->push_back(v);
                 k = e;

@@ -27,12 +27,12 @@ static bool addr_less(const Addr& x, const Addr& y) {
 
 struct Node {
     Inst* lane[4];
-    int kid[2] = {-1, -1};
+    int kid[3] = {-1, -1, -1};
     i64 imm = 0;
     Inst* anchor = nullptr;
     Block* blk = nullptr;
     Inst* vec = nullptr;
-    enum Kind : u8 { Load, Const, Splat, Bin, Shift, Rot, MulLo, Perm, Gather, Phi, Have } kind;
+    enum Kind : u8 { Load, Const, Splat, Bin, Fma, Shift, Rot, MulLo, Perm, Gather, Phi, Have } kind;
     u8 where = 0;
 };
 
@@ -313,7 +313,7 @@ class Pass {
             n.anchor = lo ? blk->insts[lo - 1] : nullptr;
             return add(n);
         }
-        Inst *x[4], *y[4];
+        Inst *x[4], *y[4], *z[4];
         auto operands = [&](Inst* const* in, bool commutative) {
             for (int k = 0; k < lanes_; ++k) {
                 x[k] = in[k]->ops[0], y[k] = in[k]->ops[1];
@@ -337,6 +337,12 @@ class Pass {
                 if (!pairs_) return gather(n, l, use);
                 operands(l, false);
                 n.kind = Node::Bin;
+                break;
+            case Op::FFma:
+                if (!pairs_ || !(fma_of(m_.isa, f_) || target_fma_is_baseline)) return gather(n, l, use);
+                operands(l, false);
+                for (int k = 0; k < lanes_; ++k) z[k] = l[k]->ops[2];
+                n.kind = Node::Fma;
                 break;
             case Op::Phi:
                 operands(l, false);
@@ -395,13 +401,20 @@ class Pass {
         if (kx < 0) return -1;
         int ky = -1;
         Node::Kind kind = nodes_[id].kind;
-        if (kind == Node::Bin || kind == Node::MulLo || phi) {
+        if (kind == Node::Bin || kind == Node::Fma || kind == Node::MulLo || phi) {
             use_ = blk, end_ = phi ? blk->preds[1] : nullptr;
             ky = build(y, depth + 1);
             if (ky < 0) return -1;
         }
+        int kz = -1;
+        if (kind == Node::Fma) {
+            use_ = blk, end_ = nullptr;
+            kz = build(z, depth + 1);
+            if (kz < 0) return -1;
+        }
         nodes_[id].kid[0] = kx;
         nodes_[id].kid[1] = ky;
+        nodes_[id].kid[2] = kz;
         return id;
     }
     Block* use_ = nullptr;
@@ -586,6 +599,7 @@ class Pass {
         Node n = n0;
         Inst* a = n.kid[0] >= 0 ? emit(n.kid[0]) : nullptr;
         Inst* c = n.kid[1] >= 0 ? emit(n.kid[1]) : nullptr;
+        Inst* d = n.kid[2] >= 0 ? emit(n.kid[2]) : nullptr;
         Inst* v = nullptr;
         switch (n.kind) {
             case Node::Const: {
@@ -650,6 +664,9 @@ class Pass {
                 v = make(n.lane[0]->op == Op::Mul ? Op::VOp : n.lane[0]->op == Op::FRound32 ? n.lane[0]->ops[0]->op : n.lane[0]->op,
                          vt_, {a, c}, n.anchor, n.blk);
                 if (n.lane[0]->op == Op::Mul) v->imm = x86_vop_pmull(false, false);
+                break;
+            case Node::Fma:
+                v = make(Op::FFma, vt_, {a, c, d}, n.anchor, n.blk);
                 break;
             case Node::Shift: v = make(n.lane[0]->op, vt_, {a, scalar_const(n.imm)}, n.anchor); break;
             case Node::MulLo:
@@ -880,7 +897,7 @@ class Pass {
         for (const Node& n : nodes_) {
             if (n.kind == Node::Gather) ok &= member(n.lane[0]) == 0 && member(n.lane[1]) == 0;
             bool out = (n.blk ? n.blk : b_)->loop_depth < b_->loop_depth;
-            gain += n.kind == Node::Bin ? (n.lane[0]->op == Op::FDiv ? 6 : 2) : n.kind == Node::Load || n.kind == Node::Phi ? 2 : 0;
+            gain += n.kind == Node::Bin ? (n.lane[0]->op == Op::FDiv ? 6 : 2) : n.kind == Node::Fma ? 4 : n.kind == Node::Load || n.kind == Node::Phi ? 2 : 0;
             gain -= out ? 0 : n.kind == Node::Gather ? 3 : n.kind == Node::Splat && !splat_[n.lane[0]->id] ? 2 : 0;
         }
         ok = ok && plan_extracts(ex, &cost) && gain > cost;

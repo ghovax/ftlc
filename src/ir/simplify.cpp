@@ -1892,6 +1892,14 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                     changed = true;
                     continue;
                 }
+                if (i->op == Op::Bitcast && (i->ty == Ty::F64 || i->ty == Ty::F32)
+                    && i->ops[0]->op == Op::Load && i->ops[0]->mem == i->ops[0]->ty
+                    && ty_size(i->ops[0]->ty) == ty_size(i->ty) && single_use(i->ops[0])) {
+                    Inst* ld = i->ops[0];
+                    ld->ty = ld->mem = i->ty;
+                    changed = replaced(rep, i, ld);
+                    continue;
+                }
                 if ((i->op == Op::Bitcast && i->ops[0]->op == Op::Bitcast && i->ops[0]->ops[0]->ty == i->ty)
                     || (i->op == Op::FTrunc && i->ops[0]->op == Op::FExt)
                     || (i->op == Op::FExt && i->ops[0]->op == Op::FTrunc && is_float_exact(i->ops[0]->ops[0], 0))) {

@@ -91,7 +91,8 @@ bool widen_counted_extensions(Function& f);
     if (op == Op::VConst) return vt == Ty::V2F64 || vt == Ty::V128;
     return (vt == Ty::V2F64 || (vt == Ty::V128 && lane == Ty::F32))
         && (op == Op::Load || op == Op::Store || op == Op::Splat || op == Op::FAdd || op == Op::FSub || op == Op::FMul
-            || op == Op::FDiv || op == Op::FSqrt);
+            || op == Op::FDiv || op == Op::FSqrt
+            || (target_fma_is_baseline && (op == Op::FFma || (vt == Ty::V2F64 && (op == Op::VPack || op == Op::VLane)))));
 }
 bool vectorize_loops(Function& f, bool avx2, bool zmm = false, bool fma = false, bool size = false);
 bool vectorize_byte_row(Function& f, Block* b);

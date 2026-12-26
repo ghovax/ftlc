@@ -86,8 +86,11 @@ struct Import {
 String bind_opcodes(const Vec<Import>& imports, usize seg, u64 off) {
     String o = "\x51";
     o += char(0x70 | seg), put_uleb(o, off);
-    for (const Import& i : imports)
-        o += '\x20', put_uleb(o, i.library), o += '\x40', o += i.symbol, o += '\0', o += '\x90';
+    for (const Import& i : imports) {
+        if (i.library == 0) o += '\x3e';
+        else o += '\x20', put_uleb(o, i.library);
+        o += '\x40', o += i.symbol, o += '\0', o += '\x90';
+    }
     return o += '\0';
 }
 void put_export_node(String& o, Span<const Pair<String, u64>> names, usize depth) {
@@ -147,6 +150,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         l = 1;
     };
     Vec<StringView> libraries{target_host_prefixes[0].module};
+    for (const String& d : macos_dylibs)
+        if (!contains(libraries, StringView(d))) libraries.push_back(d);
     Vec<Import> imports;
     UnorderedMap<const Function*, usize> import_index;
     for (const Reloc& r : img.relocs) {
@@ -156,6 +161,13 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                  && import_index.try_emplace(r.func, imports.size()).second) {
             if (it == m.host_imports.end()) {
                 imports.push_back({"_" + r.func->name.substr(target_host_prefixes[0].prefix.size()), 1});
+                continue;
+            }
+            if (it->second.first == "*") {
+                usize ord = macos_dylibs.size() == 1
+                    ? usize(find(libraries, StringView(macos_dylibs[0])) - libraries.begin()) + 1
+                    : 0;
+                imports.push_back({"_" + it->second.second, ord});
                 continue;
             }
             StringView library =
@@ -391,7 +403,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                 glob_addr[i]
             );
         }
-    for (const Import& i : imports) symbol(i.symbol, 1, 0, u16(i.library << 8), 0);
+    for (const Import& i : imports) symbol(i.symbol, 1, 0, u16((i.library ? i.library : 0xfe) << 8), 0);
     Vec<Pair<String, u64>> exported;
     for (const auto& [f, name] : m.host_exports)
         exported.push_back({"_" + name, text_off + u64(f->text_pos)});

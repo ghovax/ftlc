@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #include "front/parser_impl.h"
+#include "arch/a64/a64_inline_asm.h"
 
 namespace Ftl {
 
@@ -298,7 +299,7 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
     String t;
     for (usize i = 0; i < tmpl.size(); ++i) {
         char ch = tmpl[i];
-        if (ch == '#') {
+        if (target_is_x64 && ch == '#') {
             while (i + 1 < tmpl.size() && tmpl[i + 1] != '\n') ++i;
             continue;
         }
@@ -317,7 +318,7 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
     }
     while (!t.empty() && t.back() == ' ') t.pop_back();
     ascii_lower(t);
-    bool known = target_is_x64 || t.empty();
+    bool known = target_is_x64 || arch_info.arch == Arch::A64 || t.empty();
     if constexpr (arch_info.arch == Arch::A64)
         for (auto [a64, x64] : {Pair<StringView, StringView>{"brk", "ud2"}, {".inst 0xd4200000", "ud2"}, {"nop", "nop"},
                                 {"yield", "pause"}, {"isb", "isb"}, {"isb sy", "isb"}, {"dmb ish", "mfence"},
@@ -522,6 +523,325 @@ Stmt* Parser::asm_blob(
     const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOperand>& ins, const Vec<String>& clobbers, const Vec<u32>& labels,
     SrcLoc loc
 ) {
+    if constexpr (arch_info.arch == Arch::A64) {
+        struct AOp {
+            AsmOperand* o;
+            bool out, in;
+            char kind = 0; // 'r', 'm', 'i', 'f' (fp)
+            int reg = -1;
+            int match = -1;
+            i64 imm = 0;
+            usize slot = 0;
+        };
+        auto unsupported = [&](const String& why) {
+            fatal(loc, "cannot assemble this AArch64 inline assembly: {}", why);
+        };
+        auto lower = [](String s) {
+            ascii_lower(s);
+            return s;
+        };
+        u32 used_gpr = 0;
+        u32 clob_callee = 0;
+        auto mark_reg = [&](StringView name, bool clob) {
+            int num = 0, cls = 0;
+            if (a64_register(lower(String(name)), num, cls) && (cls == 8 || cls == 4) && num < 31) {
+                used_gpr |= 1u << num;
+                if (clob && num >= 19 && num <= 28) clob_callee |= 1u << num;
+            }
+        };
+        for (const String& c : clobbers) mark_reg(c, true);
+        // Scan template for explicitly referenced GPRs (x0..x30, w0..w30, fp, lr)
+        for (usize p = 0; p < tmpl.size(); ++p) {
+            if (tmpl[p] == '%' && p + 1 < tmpl.size() && tmpl[p + 1] == '[') {
+                usize e = tmpl.find(']', p + 2);
+                if (e != String::npos) p = e;
+                continue;
+            }
+            if (std::isalnum(u8(tmpl[p])) || tmpl[p] == '_') {
+                usize s = p;
+                while (p < tmpl.size() && (std::isalnum(u8(tmpl[p])) || tmpl[p] == '_')) ++p;
+                if (s == 0 || tmpl[s - 1] != '%') mark_reg(StringView(tmpl).substr(s, p - s), false);
+                --p;
+            }
+        }
+        Vec<AOp> ops;
+        bool impossible = false;
+        auto classify = [&](AsmOperand& o, bool out) {
+            AOp x{&o, out, !out || o.con.contains('+')};
+            if (out && o.con.find_first_of("=+") == String::npos) fatal(loc, "output operand constraint lacks '='");
+            String c;
+            for (char ch : o.con) {
+                if (ch == ',') break;
+                if (ch != '=' && ch != '+' && ch != '&' && ch != '%' && ch != ' ') c += ch;
+            }
+            if (!c.empty() && c.size() <= 2 && c.find_first_not_of("0123456789") == String::npos) {
+                usize n = 0;
+                for (char d : c) n = n * 10 + usize(d - '0');
+                if (n >= ops.size() || ops[n].kind != 'r') unsupported("matching constraint \"" + o.con + "\"");
+                x.kind = ops[n].kind, x.match = int(n), x.reg = ops[n].reg;
+                return x;
+            }
+            Type* ty = decay(o.e)->ty;
+            bool gpr = c.find_first_of("rgl") != String::npos;
+            bool mem = c.find_first_of("mQoV") != String::npos;
+            bool imm = c.find_first_of("iInKLMNO") != String::npos;
+            i64 cv = 0;
+            if (!out && imm && constant_int(o.e, &cv)) {
+                x.kind = 'i', x.imm = cv;
+                return x;
+            }
+            if (o.e->kind == ExprKind::Var && o.e->var) {
+                auto rit = lx_.asm_regs.find(u64{o.e->var->name} << 32 | o.e->var->loc.line);
+                if (rit != lx_.asm_regs.end() && gpr) {
+                    int num = 0, cls = 0;
+                    if (a64_register(lower(rit->second), num, cls) && (cls == 8 || cls == 4) && num < 31) {
+                        x.kind = 'r', x.reg = num;
+                        used_gpr |= 1u << num;
+                        return x;
+                    }
+                }
+            }
+            if (gpr && (ty->is_integer() || ty->is_ptr() || ty->kind == TypeKind::Array)) {
+                x.kind = 'r';
+            } else if (mem) {
+                x.kind = 'm';
+            } else if (!out && imm) {
+                impossible = true;
+                x.kind = 'i';
+            } else {
+                unsupported("constraint \"" + o.con + "\" for type '" + Types::display(ty) + "'");
+            }
+            return x;
+        };
+        for (AsmOperand& o : outs) ops.push_back(classify(o, true));
+        for (AsmOperand& o : ins) ops.push_back(classify(o, false));
+        if (impossible) return asm_impossible_stmt(loc);
+        auto take_gpr = [&]() {
+            static constexpr int order[] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 8, 16, 17};
+            for (int r : order)
+                if (!(used_gpr >> r & 1)) return used_gpr |= 1u << r, r;
+            unsupported("too many register operands");
+            return 0;
+        };
+        for (AOp& x : ops) {
+            if (x.match >= 0) x.reg = ops[usize(x.match)].reg;
+            else if ((x.kind == 'r' || x.kind == 'm') && x.reg < 0) x.reg = take_gpr();
+        }
+        // Check if we can use direct mode (zero stack slots, exact SP preserved)
+        AOp* direct_out = nullptr;
+        int n_out = 0, n_in = 0;
+        bool can_direct = labels.empty() && clob_callee == 0;
+        for (AOp& x : ops) {
+            if (x.out) {
+                if (x.kind != 'r') can_direct = false;
+                direct_out = &x;
+                ++n_out;
+            }
+            if (x.in && x.kind != 'i') ++n_in;
+            if (x.kind == 'r' && x.reg >= 19 && x.reg <= 28) can_direct = false;
+        }
+        if (n_out > 1 || n_in > 7) can_direct = false;
+
+        auto print_op = [&](const AOp& x, char mod) -> String {
+            switch (x.kind) {
+                case 'r': return a64_reg_name(x.reg, mod == 'w' ? 4 : 8);
+                case 'm': return "[" + a64_reg_name(x.reg, 8) + "]";
+                case 'i': return (mod == 'c' || mod == 'a' || mod == 'n' ? "" : "#")
+                                 + std::to_string(mod == 'n' ? i64(0 - u64(x.imm)) : x.imm);
+                default: return "";
+            }
+        };
+        String body;
+        String unique = std::to_string(lx_.strings.size());
+        Vec<usize> plus;
+        for (usize k = 0; k < outs.size(); ++k)
+            if (outs[k].con.contains('+')) plus.push_back(k);
+        for (usize p = 0; p < tmpl.size(); ++p) {
+            char c = tmpl[p];
+            if (c != '%' || p + 1 >= tmpl.size()) {
+                body += c;
+                continue;
+            }
+            c = tmpl[++p];
+            if (c == '%' || c == '{' || c == '|' || c == '}') {
+                body += c;
+                continue;
+            }
+            if (c == '=') {
+                body += unique;
+                continue;
+            }
+            char mod = 0;
+            if (std::isalpha(u8(c)) && p + 1 < tmpl.size()
+                && (std::isdigit(u8(tmpl[p + 1])) || tmpl[p + 1] == '['))
+                mod = c, c = tmpl[++p];
+            usize n = SIZE_MAX;
+            if (c == '[') {
+                usize e = tmpl.find(']', p);
+                if (e == String::npos) unsupported("unterminated operand name");
+                String name = tmpl.substr(p + 1, e - p - 1);
+                for (usize k = 0; k < ops.size(); ++k)
+                    if (ops[k].o->name == name) n = k;
+                for (usize k = 0; k < labels.size(); ++k)
+                    if (interner().name(labels[k]) == name) n = ops.size() + k;
+                p = e;
+            } else if (c >= '0' && c <= '9') {
+                n = usize(c - '0');
+                if (p + 1 < tmpl.size() && tmpl[p + 1] >= '0' && tmpl[p + 1] <= '9') n = n * 10 + usize(tmpl[++p] - '0');
+            }
+            if (c != '[' && n != SIZE_MAX && n >= ops.size())
+                n = n < ops.size() + plus.size() ? plus[n - ops.size()] : n - plus.size();
+            if (n >= ops.size() + labels.size()) unsupported("operand reference in \"" + tmpl + "\"");
+            body += n < ops.size() ? print_op(ops[n], mod) : ".Lftl_goto" + std::to_string(n - ops.size());
+        }
+
+        auto out_value = [&](Expr* v, Type* t) { return cast(t->kind == TypeKind::Bool ? cast(v, uchar_type) : v, t); };
+        String text;
+        if (can_direct) {
+            // Collect inputs -> passed in X0..X(n_in-1), move to target regs
+            Vec<Pair<int, int>> moves; // (dst_reg, src_reg)
+            Vec<Expr*> in_args;
+            Expr* seq = nullptr;
+            if (Expr* e = direct_out ? direct_out->o->e : nullptr; e && e->is_lvalue() && e->kind != ExprKind::Var && !e->bit_width)
+                seq = pin_address(direct_out->o->e, loc);
+            for (AOp& x : ops) {
+                if (!x.in || x.kind == 'i') continue;
+                Expr* e = x.o->e;
+                if (x.kind == 'm' && !e->is_lvalue()) {
+                    Var* v = new_temp(e->ty, loc);
+                    seq = comma(seq, assign(var_ref(v, loc), e));
+                    e = var_ref(v, loc);
+                }
+                Var* t = new_temp(long_type, loc);
+                seq = comma(seq, assign(var_ref(t, loc), cast(x.kind == 'm' ? addr_of(e) : decay(e), long_type)));
+                int src_r = int(in_args.size());
+                in_args.push_back(var_ref(t, loc));
+                if (x.reg != src_r) moves.push_back({x.reg, src_r});
+            }
+            // Emit parallel register moves (simple sequential with scratch x17 for cycles)
+            while (!moves.empty()) {
+                bool progressed = false;
+                for (usize k = 0; k < moves.size(); ++k) {
+                    int dst = moves[k].first, src = moves[k].second;
+                    bool blocked = false;
+                    for (usize j = 0; j < moves.size(); ++j)
+                        if (j != k && moves[j].second == dst) blocked = true;
+                    if (!blocked) {
+                        text += "mov x" + std::to_string(dst) + ", x" + std::to_string(src) + "\n";
+                        moves.erase(moves.begin() + k);
+                        progressed = true;
+                        break;
+                    }
+                }
+                if (!progressed) {
+                    int src = moves[0].second;
+                    text += "mov x17, x" + std::to_string(src) + "\n";
+                    for (auto& mv : moves)
+                        if (mv.second == src) mv.second = 17;
+                }
+            }
+            text += body + "\n";
+            if (direct_out && direct_out->reg != 0)
+                text += "mov x0, x" + std::to_string(direct_out->reg) + "\n";
+            String code;
+            if (String err = assemble_a64(text, code); err.starts_with("invalid: "))
+                fatal(loc, "invalid inline assembly: {} in \"{}\"", err.c_str() + 9, tmpl);
+            else if (!err.empty())
+                unsupported(err + " in \"" + tmpl + "\"");
+            lx_.strings.push_back(std::move(code));
+            Expr* call = mk(ExprKind::Syscall, long_type, loc);
+            call->ival = asm_imm(AsmOp::Blob, i64(lx_.strings.size() - 1));
+            for (Expr* a : in_args) call->args().push_back(a);
+            if (direct_out) {
+                if (!direct_out->o->e->is_lvalue()) fatal(loc, "an asm output operand must be an lvalue");
+                call = assign(direct_out->o->e, out_value(call, direct_out->o->e->ty));
+            }
+            return expr_stmt(cast(comma(seq, call), void_type), loc);
+        }
+
+        // General slot-buffer mode: &buf[0] passed in X0
+        usize nslots = 0;
+        for (AOp& x : ops) {
+            if (x.match >= 0) x.slot = ops[usize(x.match)].slot;
+            else if (x.kind == 'r' || x.kind == 'm') x.slot = nslots++;
+        }
+        usize goto_slot = labels.empty() ? 0 : nslots++;
+        // Pick a free base reg not used by the asm; if none, save/restore x19 on stack
+        int base = -1;
+        bool spill_base = false;
+        for (int r : {9, 10, 11, 12, 13, 14, 15, 16, 17, 8, 7, 6, 5, 4, 3, 2, 1, 0})
+            if (!(used_gpr >> r & 1)) { base = r; break; }
+        if (base < 0) base = 19, spill_base = true;
+        Vec<Pair<int, usize>> save_slots;
+        for (int r = 19; r <= 28; ++r)
+            if ((clob_callee >> r & 1) || ((used_gpr >> r & 1) && r != base)) save_slots.push_back({r, nslots++});
+        if (spill_base) text += "str x19, [sp, #-16]!\n";
+        if (base != 0) text += "mov x" + std::to_string(base) + ", x0\n";
+        for (auto [r, sl] : save_slots)
+            text += "str x" + std::to_string(r) + ", [x" + std::to_string(base) + ", #" + std::to_string(sl * 8) + "]\n";
+        for (const AOp& x : ops)
+            if (x.in && (x.kind == 'r' || x.kind == 'm'))
+                text += "ldr x" + std::to_string(x.reg) + ", [x" + std::to_string(base) + ", #" + std::to_string(x.slot * 8) + "]\n";
+        text += body + "\n";
+        if (!labels.empty()) {
+            text += "mov x17, #0\nstr x17, [x" + std::to_string(base) + ", #" + std::to_string(goto_slot * 8) + "]\nb .Lftl_out\n";
+            for (usize k = 0; k < labels.size(); ++k)
+                text += ".Lftl_goto" + std::to_string(k) + ": mov x17, #" + std::to_string(k + 1)
+                      + "\nstr x17, [x" + std::to_string(base) + ", #" + std::to_string(goto_slot * 8) + "]\nb .Lftl_out\n";
+            text += ".Lftl_out:\n";
+        }
+        for (const AOp& x : ops)
+            if (x.out && x.kind == 'r')
+                text += "str x" + std::to_string(x.reg) + ", [x" + std::to_string(base) + ", #" + std::to_string(x.slot * 8) + "]\n";
+        for (auto [r, sl] : save_slots)
+            text += "ldr x" + std::to_string(r) + ", [x" + std::to_string(base) + ", #" + std::to_string(sl * 8) + "]\n";
+        if (spill_base) text += "ldr x19, [sp], #16\n";
+        String code;
+        if (String err = assemble_a64(text, code); err.starts_with("invalid: "))
+            fatal(loc, "invalid inline assembly: {} in \"{}\"", err.c_str() + 9, tmpl);
+        else if (!err.empty())
+            unsupported(err + " in \"" + tmpl + "\"");
+        lx_.strings.push_back(std::move(code));
+        Var* buf = nslots ? new_temp(array(long_type, i64(nslots)), loc) : nullptr;
+        auto slot = [&](usize k) { return index(var_ref(buf, loc), int_lit(i64(k), long_type, loc), loc); };
+        Expr* seq = nullptr;
+        for (AOp& x : ops)
+            if (x.out && x.kind != 'm' && x.o->e->is_lvalue() && x.o->e->kind != ExprKind::Var && !x.o->e->bit_width)
+                seq = comma(seq, pin_address(x.o->e, loc));
+        for (AOp& x : ops) {
+            Expr* e = x.o->e;
+            if (x.kind == 'm') {
+                if (!e->is_lvalue()) {
+                    Var* v = new_temp(e->ty, loc);
+                    seq = comma(seq, assign(var_ref(v, loc), e));
+                    e = var_ref(v, loc);
+                }
+                seq = comma(seq, assign(slot(x.slot), cast(addr_of(e), long_type)));
+            } else if (x.kind == 'r' && x.in) {
+                seq = comma(seq, assign(slot(x.slot), cast(decay(e), long_type)));
+            }
+        }
+        Expr* call = mk(ExprKind::Syscall, long_type, loc);
+        call->ival = asm_imm(AsmOp::Blob, i64(lx_.strings.size() - 1));
+        if (buf) call->args().push_back(decay(var_ref(buf, loc)));
+        seq = comma(seq, call);
+        for (AOp& x : ops) {
+            if (!x.out || x.kind != 'r') continue;
+            if (!x.o->e->is_lvalue()) fatal(loc, "an asm output operand must be an lvalue");
+            seq = comma(seq, assign(x.o->e, out_value(slot(x.slot), x.o->e->ty)));
+        }
+        if (labels.empty()) return expr_stmt(cast(seq, void_type), loc);
+        Stmt* b = mk_stmt(StmtKind::Block, loc);
+        b->list().push_back(expr_stmt(cast(seq, void_type), loc));
+        for (usize k = 0; k < labels.size(); ++k) {
+            Stmt* test = mk_stmt(StmtKind::If, loc);
+            test->expr = bin(ExprKind::Eq, cmp_type(), slot(goto_slot), int_lit(i64(k + 1), long_type, loc));
+            test->body = mk_stmt(StmtKind::Goto, loc);
+            test->body->label = labels[k];
+            b->list().push_back(test);
+        }
+        return b;
+    }
     struct Op {
         AsmOperand* o;
         bool out, in;
@@ -1374,10 +1694,15 @@ Var* Parser::add_local(u32 name, Type* ty, SrcLoc loc) {
             ascii_lower(r);
             if (!r.empty() && r[0] == '%') r.erase(0, 1);
             int num = 0, cls = 0;
-            bool apx = r.size() >= 3 && r[0] == 'r' && (r[1] == '1' || r[1] == '2' || r[1] == '3') && r[2] >= '0'
-                && r[2] <= '9' && (r.size() == 3 || std::strchr("dwb", r[3]));
-            if (!apx && r != "ah" && r != "bh" && r != "ch" && r != "dh" && !att_register(r, num, cls))
-                error(loc, "invalid register name for '{}'", interner().name(name));
+            if constexpr (arch_info.arch == Arch::A64) {
+                if (!a64_register(r, num, cls))
+                    error(loc, "invalid register name for '{}'", interner().name(name));
+            } else {
+                bool apx = r.size() >= 3 && r[0] == 'r' && (r[1] == '1' || r[1] == '2' || r[1] == '3') && r[2] >= '0'
+                    && r[2] <= '9' && (r.size() == 3 || std::strchr("dwb", r[3]));
+                if (!apx && r != "ah" && r != "bh" && r != "ch" && r != "dh" && !att_register(r, num, cls))
+                    error(loc, "invalid register name for '{}'", interner().name(name));
+            }
         }
     if (v != self_decl_) fn_->locals.push_back(v);
     if (ty->size > 4096 && !prog_.memset && !in_runtime()) prog_.memset = rt("memset");

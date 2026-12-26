@@ -49,11 +49,18 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
                     "declare the parameter void* and pass the address the system finds for a function with "
                     "export_name ({})",
                     irf->name, arch_info.arch == Arch::A64 ? "dlsym" : "GetProcAddress");
+            usize darwin_off = 0, slot_off = 0;
             for (int left[2] = {8, 8}; const Type* t : f->ty->params)
-                if (arch_info.arch == Arch::A64 && --left[t->is_float()] < 0 && t->size < 8)
-                    fatal(
-                        f->loc, "'{}' is named to the host: a parameter passed on the stack must have 8 bytes",
-                        irf->name);
+                if (arch_info.arch == Arch::A64 && --left[t->is_float()] < 0) {
+                    usize al = t->align ? t->align : 1;
+                    darwin_off = (darwin_off + al - 1) & ~(al - 1);
+                    if (darwin_off != slot_off)
+                        fatal(
+                            f->loc, "'{}' is named to the host: a parameter passed on the stack must have 8 bytes",
+                            irf->name);
+                    darwin_off += t->size;
+                    slot_off += 8;
+                }
         }
         if (!f->body && (names[0] || names[1]))
             mod.host_imports[irf] = {names[0] ? text(names[0]) : String("env"), names[1] ? text(names[1]) : irf->name};
