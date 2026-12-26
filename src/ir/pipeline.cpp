@@ -410,7 +410,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             eliminate_dead_code(f);
             if (if_convert(f, vectors_free(m, f), false, true)) simplify_cfg(f), simplify(f);
         }
-        if (target_has_x86_vector_ops) GATED(loops, reassociate_loop_chains(f, true));
+        if (target_has_x86_vector_ops || arch_info.arch == Arch::A64) GATED(loops, reassociate_loop_chains(f, true));
         if (GATED(loops, count_up_loops(f))) {
             simplify(f);
             eliminate_dead_code(f);
@@ -478,10 +478,11 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             simplify(f), eliminate_dead_code(f);
         if (float_phi_webs(f)) simplify(f), eliminate_dead_code(f);
         if ((target_has_x86_vector_ops || arch_info.arch == Arch::A64) && slp_vectorize(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp");
+        if (GATED(loops, reduce_counter_products(f))) eliminate_dead_code(f);
         if (GATED(loops, rotate_simple_loops(f))) {
             simplify(f), simplify_cfg(f), eliminate_dead_code(f);
             if (arch_info.arch == Arch::A64 && unroll_v2f64_loops(f))
-                simplify(f), simplify_cfg(f), eliminate_dead_code(f);
+                simplify(f), local_value_numbering(m, f), simplify_cfg(f), eliminate_dead_code(f);
         }
         bool floats = has_floats(f);
         if (target_has_x86_vector_ops && GATED(floats, slp_vectorize_f32x4(m, f)))
@@ -489,7 +490,6 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (target_has_x86_vector_ops && slp_vectorize_int(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp int");
         if (split_combined_stores(f)) eliminate_dead_code(f);
         if (split_reloaded_copies(f)) eliminate_dead_code(f);
-        if (GATED(loops, reduce_counter_products(f))) eliminate_dead_code(f);
         GATED(loops, rebase_latch_counters(f));
         bool exts = false, low_halves = false;
         fold_load_extensions(f, exts, low_halves);

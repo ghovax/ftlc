@@ -1502,14 +1502,25 @@ static Inst* exit_test(Function& f, const Vec<u8>& in, Inst* iv, Inst* next, Blo
 bool reduce_counter_products(Function& f) {
     Vec<u8> wanted;
     i64 k = 0;
-    for (Inst* m : insts_of(f))
-        if ((m->op == Op::Mul || m->op == Op::Shl) && counter_scale(m))
-            if (const Inst* x = scaled_phi(m, k); x && x->ops.size() == 2)
-                for (const Inst* o : x->ops)
-                    if (o->op == Op::Add && o->ops[0] == x && o->ops[1]->is_const()) {
-                        if (wanted.empty()) wanted.assign(usize(f.next_id), 0);
-                        wanted[x->id] = 1;
-                    }
+    auto mark_phi = [&](const Inst* x) {
+        if (!x || x->op != Op::Phi || x->ops.size() != 2) return;
+        for (const Inst* o : x->ops)
+            if (o->op == Op::Add && o->ops[0] == x && o->ops[1]->is_const()) {
+                if (wanted.empty()) wanted.assign(usize(f.next_id), 0);
+                wanted[x->id] = 1;
+            }
+    };
+    for (Inst* m : insts_of(f)) {
+        if ((m->op == Op::Mul || m->op == Op::Shl) && counter_scale(m)) {
+            mark_phi(scaled_phi(m, k));
+        } else if (m->op == Op::Mul && m->ty == Ty::I64) {
+            for (int side = 0; side < 2; ++side) {
+                const Inst* a = m->ops[side];
+                if (a->op == Op::Phi) mark_phi(a);
+                else if (a->op == Op::Add && a->ty == Ty::I64 && a->ops[1]->is_const()) mark_phi(a->ops[0]);
+            }
+        }
+    }
     if (wanted.empty()) return false;
     compute_rpo(f);
     compute_dominators(f);
@@ -1606,6 +1617,56 @@ bool reduce_counter_products(Function& f) {
                     }
                 }
                 if (repl.empty()) repl.resize(1, nullptr);
+            }
+            if (innermost && iv->ty == Ty::I64) {
+                for (int inv_round = 0; inv_round < 2; ++inv_round) {
+                    Inst* inv = nullptr;
+                    products.clear();
+                    for (Block* x : body) {
+                        if (!dominates(x, latch)) continue;
+                        for (Inst* m : x->insts) {
+                            if (m->op != Op::Mul || m->ty != Ty::I64 || (usize(m->id) < repl.size() && repl[m->id]))
+                                continue;
+                            for (int side = 0; side < 2; ++side) {
+                                Inst* a = m->ops[side];
+                                Inst* b = m->ops[1 - side];
+                                if (b->is_const() || (b->block && in[b->block->id])) continue;
+                                if (inv && b != inv) continue;
+                                i64 mk = 0;
+                                bool hit = (a == iv);
+                                if (!hit && a->op == Op::Add && a->ty == Ty::I64 && a->ops[0] == iv && a->ops[1]->is_const())
+                                    hit = true, mk = a->ops[1]->imm;
+                                if (hit) {
+                                    inv = b;
+                                    products.push_back({m, mk});
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!inv || products.empty()) break;
+                    IRBuilder P = B.before_terminator(pre);
+                    Inst* start = iv->ops[1 - back];
+                    Inst* init = start->is_const(0) ? B.entry_const(Ty::I64, 0) : P.make(Op::Mul, Ty::I64, {start, inv});
+                    Inst* stride = step == 1 ? inv : P.make(Op::Mul, Ty::I64, {inv, B.entry_const(Ty::I64, step)});
+                    Inst* p = f.new_inst(Op::Phi, Ty::I64);
+                    p->ops = {init, init};
+                    h->insert_at(0, p);
+                    ++hk;
+                    Inst* pn = B.at_index(next->block, next->block->index_of(next) + 1).make(Op::Add, Ty::I64, {p, stride});
+                    set_operand(p, back, pn);
+                    for (const CounterProduct& q : products) {
+                        if (q.k) {
+                            Inst* off = q.k == 1 ? inv : P.make(Op::Mul, Ty::I64, {inv, B.entry_const(Ty::I64, q.k)});
+                            q.mul->set_op(Op::Add);
+                            set_operands(q.mul, {p, off});
+                        } else {
+                            if (repl.size() <= usize(q.mul->id)) repl.resize(usize(f.next_id), nullptr);
+                            repl[q.mul->id] = p;
+                        }
+                    }
+                    if (repl.empty()) repl.resize(1, nullptr);
+                }
             }
         }
     }

@@ -137,7 +137,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     u32 align_ = 16;
     bool frame_ = false, record_ = true;
     bool may_tail_ = false;
-    bool facts_ = false, has_call_ = false, needs_fp_ = false, stack_params_ = false;
+    bool facts_ = false, has_call_ = false, has_any_call_ = false, needs_fp_ = false, stack_params_ = false;
     Inst* tail_ret_ = nullptr;
     bool small_ = false;
     Vec<u32> saved_int_, saved_fp_;
@@ -161,7 +161,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     static bool fixed_reg_op(Op op) { return op == Op::Call || op == Op::Syscall || op == Op::MemCopy; }
     RegMask allowed_regs(Ty t, const RegMask* cls) const {
-        if (is_vec_ty(t)) return cls[RegisterFile::Float] & ~(RegMask{0xFF} << (V + 8));
+        if (is_vec_ty(t))
+            return has_any_call_ ? (cls[RegisterFile::Float] & ~(RegMask{0xFF} << (V + 8))) : cls[RegisterFile::Float];
         return is_fp(t) ? cls[RegisterFile::Float] : cls[RegisterFile::Int];
     }
     static bool cheap_remat(const Inst* o) {
@@ -338,8 +339,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
         u32 n[3] = {};
         for (Ty t : f_.params) next_arg(is_fp(t), n);
         stack_params_ = n[2] > 0;
-        for (Inst* i : insts_of(f_))
-            if (!i->dead && i->op == Op::Call && !tail_call(i)) has_call_ = true;
+        for (Inst* i : insts_of(f_)) {
+            if (i->dead) continue;
+            if (calls(i)) has_any_call_ = true;
+            if (i->op == Op::Call && !tail_call(i)) has_call_ = true;
+        }
     }
     bool stack_params() { return frame_facts(), stack_params_; }
     bool frame_can_move() { return frame_facts(), has_call_ && wrappable(); }
@@ -580,6 +584,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return log2_size(mem);
     }
     void analyze() {
+        frame_facts();
         usize n = usize(f_.next_id);
         skip_.assign(n, Fold::None);
         ccmp_.assign(n, false);
@@ -636,8 +641,20 @@ class FuncGen : public FuncAlloc<FuncGen> {
                              if (u->ops[0] == i && u->ops[1] == i) return false;
                              Inst* other = u->ops[0] == i ? u->ops[1] : u->ops[0];
                              return skip_[other->id] != Fold::Operand;
-                         }))
+                         })) {
                     fold_reader(i, Fold::Operand);
+                    Inst* src = i->ops[0];
+                    if (src->op == Op::VLane && src->ops[0]->ty == Ty::V2F64 && (src->imm == 0 || src->imm == 1)
+                        && src->block == b && skip_[src->id] == Fold::None && uses_[src->id].size() == 1)
+                        fold_reader(src, Fold::Operand);
+                } else if (optimized_ && i->op == Op::FNeg
+                           && (i->ty == Ty::F64 || i->ty == Ty::F32 || i->ty == Ty::V2F64)
+                           && users.size() == 1 && users[0]->block == b && users[0]->op == Op::FFma
+                           && users[0]->ty == i->ty && users[0]->ops[2] != i && users[0]->ops[0] != users[0]->ops[1]
+                           && (users[0]->ops[0] == i || users[0]->ops[1] == i)) {
+                    Inst* other = users[0]->ops[0] == i ? users[0]->ops[1] : users[0]->ops[0];
+                    if (skip_[other->id] != Fold::Operand) fold_reader(i, Fold::Operand);
+                }
             }
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
@@ -1903,8 +1920,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
                    && (skip_[x->id] == Fold::Operand || skip_[i->ops[1]->id] == Fold::Operand)) {
             Inst* vn = skip_[x->id] == Fold::Operand ? i->ops[1] : x;
             Inst* sm = (skip_[x->id] == Fold::Operand ? x : i->ops[1])->ops[0];
+            u32 lane = 0;
+            if (sm->op == Op::VLane && skip_[sm->id] == Fold::Operand) lane = u32(sm->imm), sm = sm->ops[0];
             u32 a = F(vn, FS0), b = F(sm, FS1);
-            a_.ins(vfmul_lane(d, a, b, 0));
+            a_.ins(vfmul_lane(d, a, b, lane));
         } else if (lanes && i->op >= Op::FAdd && i->op <= Op::FDiv) {
             u32 a = F(x, FS0), b = F(i->ops[1], FS1);
             a_.ins(vop3(ops[int(i->op) - int(Op::FAdd)], dbl, d, a, b));
@@ -1926,13 +1945,22 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (d != a) a_.ins(fp_unary(FpUnary::Mov, 1, d, a));
             a_.ins(vins_d1_v(d, b));
         } else if (lanes && i->op == Op::FFma) {
-            bool lane_fma = i->ty == Ty::V2F64
-                && (skip_[x->id] == Fold::Operand || skip_[i->ops[1]->id] == Fold::Operand);
-            Inst* va = lane_fma && skip_[x->id] == Fold::Operand ? i->ops[1] : x;
-            Inst* vb = lane_fma ? (skip_[x->id] == Fold::Operand ? x : i->ops[1])->ops[0] : i->ops[1];
+            bool neg0 = x->op == Op::FNeg && skip_[x->id] == Fold::Operand;
+            bool neg1 = i->ops[1]->op == Op::FNeg && skip_[i->ops[1]->id] == Fold::Operand;
+            bool sub = neg0 || neg1;
+            Inst* op0 = neg0 ? x->ops[0] : x;
+            Inst* op1 = neg1 ? i->ops[1]->ops[0] : i->ops[1];
+            bool sp0 = i->ty == Ty::V2F64 && op0->op == Op::Splat && skip_[op0->id] == Fold::Operand;
+            bool sp1 = i->ty == Ty::V2F64 && op1->op == Op::Splat && skip_[op1->id] == Fold::Operand;
+            bool lane_fma = sp0 || sp1;
+            Inst* va = sp0 ? op1 : op0;
+            Inst* vb = lane_fma ? (sp0 ? op0 : op1)->ops[0] : op1;
+            u32 lane = 0;
+            if (lane_fma && vb->op == Op::VLane && skip_[vb->id] == Fold::Operand) lane = u32(vb->imm), vb = vb->ops[0];
             u32 a = F(va, FS0), b = F(vb, FS1), c = F(i->ops[2], FS2);
             auto emit_fma = [&](u32 dst) {
-                a_.ins(lane_fma ? vfmla_lane(dst, a, b, 0) : vfmla(dbl, dst, a, b));
+                if (sub) a_.ins(lane_fma ? vfmls_lane(dst, a, b, lane) : vfmls(dbl, dst, a, b));
+                else a_.ins(lane_fma ? vfmla_lane(dst, a, b, lane) : vfmla(dbl, dst, a, b));
             };
             if (d == c) {
                 emit_fma(d);
@@ -2016,8 +2044,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 return done(i, d);
             }
             case Op::FFma: {
-                u32 a = F(x, FS0), b = F(i->ops[1], FS1), c = F(i->ops[2], FS2), d = D(i, FS0);
-                a_.ins(fmadd(dbl_of(i->ty), d, a, b, c));
+                bool neg0 = x->op == Op::FNeg && skip_[x->id] == Fold::Operand;
+                bool neg1 = i->ops[1]->op == Op::FNeg && skip_[i->ops[1]->id] == Fold::Operand;
+                Inst* op0 = neg0 ? x->ops[0] : x;
+                Inst* op1 = neg1 ? i->ops[1]->ops[0] : i->ops[1];
+                u32 a = F(op0, FS0), b = F(op1, FS1), c = F(i->ops[2], FS2), d = D(i, FS0);
+                a_.ins((neg0 || neg1) ? fmsub(dbl_of(i->ty), d, a, b, c) : fmadd(dbl_of(i->ty), d, a, b, c));
                 return done(i, d);
             }
             case Op::VLane: {
@@ -2180,6 +2212,88 @@ class FuncGen : public FuncAlloc<FuncGen> {
             } else if (e.kind == SegEvent::End) loc_[v] = slot_of_[v];
     }
 
+    void pair_mem_run(usize from, usize to) {
+        if (to < from + 8) return;
+        usize n = (to - from) / 4;
+        Vec<u32> ws(n);
+        std::memcpy(ws.data(), a_.code.data() + from, n * 4);
+        struct MemOp {
+            u8 kind = 0; // 1=ldrq, 2=strq, 3=ldrd, 4=strd, 5=ldrx, 6=strx
+            u8 rt = 0, rn = 0;
+            i32 off = 0;
+            u8 scale = 0;
+        };
+        auto decode = [](u32 w) -> MemOp {
+            u32 top = w & 0xFFC00000u;
+            u8 rt = u8(w & 31u), rn = u8((w >> 5) & 31u);
+            i32 imm12 = i32((w >> 10) & 0xFFFu);
+            if (top == 0x3DC00000u) return {1, rt, rn, imm12 * 16, 16};
+            if (top == 0x3D800000u) return {2, rt, rn, imm12 * 16, 16};
+            if (top == 0xFD400000u) return {3, rt, rn, imm12 * 8, 8};
+            if (top == 0xFD000000u) return {4, rt, rn, imm12 * 8, 8};
+            if (top == 0xF9400000u) return {5, rt, rn, imm12 * 8, 8};
+            if (top == 0xF9000000u) return {6, rt, rn, imm12 * 8, 8};
+            return {};
+        };
+        auto encode_pair = [](u8 kind, u8 r1, u8 r2, u8 rn, i32 off) -> u32 {
+            if (kind == 1) return ldstp_q(true, 2, r1, r2, rn, off);
+            if (kind == 2) return ldstp_q(false, 2, r1, r2, rn, off);
+            if (kind == 3) return ldstp(true, true, 2, r1, r2, rn, off);
+            if (kind == 4) return ldstp(false, true, 2, r1, r2, rn, off);
+            if (kind == 5) return ldstp(true, false, 2, r1, r2, rn, off);
+            return ldstp(false, false, 2, r1, r2, rn, off);
+        };
+        Vec<u8> used(n, 0);
+        Vec<u32> out;
+        out.reserve(n);
+        for (usize k = 0; k < n; ++k) {
+            if (used[k]) continue;
+            MemOp a = decode(ws[k]);
+            if (a.kind == 0) { out.push_back(ws[k]); continue; }
+            bool is_load = (a.kind & 1) != 0;
+            usize max_j = is_load ? min(n, k + 4) : min(n, k + 2);
+            usize match = n;
+            for (usize j = k + 1; j < max_j; ++j) {
+                if (used[j]) continue;
+                MemOp b = decode(ws[j]);
+                if (b.kind == a.kind && b.rn == a.rn
+                    && (b.off == a.off + a.scale || a.off == b.off + a.scale)
+                    && min(a.off, b.off) <= 63 * i32(a.scale)
+                    && (!is_load || a.rt != b.rt)
+                    && (a.kind != 5 || (a.rt != a.rn && b.rt != a.rn))) {
+                    // Check no intervening instruction conflicts with hoisting j to k
+                    bool ok = true;
+                    for (usize m = k + 1; m < j; ++m) {
+                        if (used[m]) continue;
+                        MemOp c = decode(ws[m]);
+                        if ((c.kind & 1) == 0) { ok = false; break; } // only hoist ldr across pure ldr
+                        bool c_gpr = c.kind == 5;
+                        bool b_gpr = b.kind == 5;
+                        if (c_gpr && c.rt == b.rn) { ok = false; break; }
+                        if (c_gpr == b_gpr && c.rt == b.rt) { ok = false; break; }
+                        if (b_gpr && b.rt == c.rn) { ok = false; break; }
+                    }
+                    if (ok) { match = j; break; }
+                }
+                if (!is_load) break;
+                if ((b.kind & 1) == 0) break;
+                if (b.kind == 5 && b.rt == a.rn) break;
+            }
+            if (match < n) {
+                MemOp b = decode(ws[match]);
+                u8 r1 = a.off < b.off ? a.rt : b.rt;
+                u8 r2 = a.off < b.off ? b.rt : a.rt;
+                out.push_back(encode_pair(a.kind, r1, r2, a.rn, min(a.off, b.off)));
+                used[match] = 1;
+            } else {
+                out.push_back(ws[k]);
+            }
+        }
+        if (out.size() < n) {
+            std::memcpy(a_.code.data() + from, out.data(), out.size() * 4);
+            a_.code.resize(from + out.size() * 4);
+        }
+    }
     void emit() {
         if (!wrap_) prologue();
         entry_moves();
@@ -2207,15 +2321,28 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (any_def_slot_)
                 for (const Inst* i : b->insts)
                     if (i->op == Op::Arg || i->op == Op::Phi) store_def_slot(i);
+            usize run_from = a_.pos();
+            usize fm = fixes_.size(), dm = out_.data.size(), cm = out_.calls.size();
             for (at_ = 0; at_ < b->insts.size(); ++at_) {
                 Inst* i = b->insts[at_];
                 if (i->dead) continue;
+                bool barrier = is_terminator(i->op) || calls(i) || i->op == Op::GlobalAddr || i->op == Op::StrAddr;
+                if (barrier && optimized_) {
+                    if (fixes_.size() == fm && out_.data.size() == dm && out_.calls.size() == cm)
+                        pair_mem_run(run_from, a_.pos());
+                }
                 bool segs = !seg_at_.empty() && !seg_at_[i->id].empty();
                 if (segs) segments_before(i);
                 inst(i);
                 if (any_def_slot_ && i->op != Op::Arg && i->op != Op::Phi) store_def_slot(i);
                 if (segs) segments_after(i);
+                if (barrier || fixes_.size() != fm || out_.data.size() != dm || out_.calls.size() != cm) {
+                    run_from = a_.pos();
+                    fm = fixes_.size(), dm = out_.data.size(), cm = out_.calls.size();
+                }
             }
+            if (optimized_ && fixes_.size() == fm && out_.data.size() == dm && out_.calls.size() == cm)
+                pair_mem_run(run_from, a_.pos());
             if (!block_segs_.empty())
                 for (auto& [v, r] : block_segs_[b->id]) loc_[v] = loop_slot_[v];
             for_each_child(b, [&](usize v, i32) {
