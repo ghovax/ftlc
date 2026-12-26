@@ -52,6 +52,8 @@ bool eliminate_dead_stores(const Module& m, Function& f);
 bool drop_stores_of_loaded_values(Function& f);
 bool fold_fresh_local_loads(Function& f);
 bool eliminate_tail_recursion(Function& f);
+bool rotate_simple_loops(Function& f);
+bool unroll_v2f64_loops(Function& f);
 bool form_switches(Function& f);
 void lower_switches(Function& f, bool keep_dense = false);
 void realign_locals(Function& f);
@@ -92,7 +94,11 @@ bool widen_counted_extensions(Function& f);
     return (vt == Ty::V2F64 || (vt == Ty::V128 && lane == Ty::F32))
         && (op == Op::Load || op == Op::Store || op == Op::Splat || op == Op::FAdd || op == Op::FSub || op == Op::FMul
             || op == Op::FDiv || op == Op::FSqrt
-            || (target_fma_is_baseline && (op == Op::FFma || (vt == Ty::V2F64 && (op == Op::VPack || op == Op::VLane)))));
+            || (target_fma_is_baseline
+                && (op == Op::FFma
+                    || (vt == Ty::V2F64
+                        && (op == Op::VPack || op == Op::VLane || op == Op::FAbs || op == Op::FNeg || op == Op::FMin
+                            || op == Op::FMax)))));
 }
 bool vectorize_loops(Function& f, bool avx2, bool zmm = false, bool fma = false, bool size = false);
 bool vectorize_byte_row(Function& f, Block* b);

@@ -236,6 +236,12 @@ inline u32 vins_d1(u32 rd, u32 rn) { return 0x4E181C00u | rn << 5 | rd; }
 inline u32 vins_d1_v(u32 rd, u32 rn) { return 0x6E180400u | rn << 5 | rd; }
 inline u32 vdup_d1(u32 rd, u32 rn) { return 0x5E180400u | rn << 5 | rd; }
 inline u32 vfmla(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x4E20CC00u | dbl << 22 | rm << 16 | rn << 5 | rd; }
+inline u32 vfmla_lane(u32 rd, u32 rn, u32 rm, u32 lane) { return 0x4FC01000u | lane << 11 | rm << 16 | rn << 5 | rd; }
+inline u32 vfmul_lane(u32 rd, u32 rn, u32 rm, u32 lane) { return 0x4FC09000u | lane << 11 | rm << 16 | rn << 5 | rd; }
+inline u32 vfabs(u32 dbl, u32 rd, u32 rn) { return 0x4EA0F800u | dbl << 22 | rn << 5 | rd; }
+inline u32 vfneg(u32 dbl, u32 rd, u32 rn) { return 0x6EA0F800u | dbl << 22 | rn << 5 | rd; }
+inline u32 vfminnm(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x4EA0C400u | dbl << 22 | rm << 16 | rn << 5 | rd; }
+inline u32 vfmaxnm(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x4E20C400u | dbl << 22 | rm << 16 | rn << 5 | rd; }
 inline u32 cnt8b(u32 vd, u32 vn) { return 0x0E205800u | vn << 5 | vd; }
 inline u32 addv8b(u32 vd, u32 vn) { return 0x0E31B800u | vn << 5 | vd; }
 

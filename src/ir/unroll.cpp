@@ -63,8 +63,11 @@ Inst* guard_walk_trip(Function& f, Block* g, Inst* d, i64 step, i64 count, Inst*
 namespace {
 
 constexpr int base_unroll_factor = 4;
-static bool unrollable(const Inst* i) {
-    if (i->op == Op::Call || is_vec_ty(i->ty) || is_vec_ty(i->mem)) return false;
+static bool unrollable(const Inst* i, bool v2f64 = false) {
+    if (i->op == Op::Call) return false;
+    if (is_vec_ty(i->ty) || is_vec_ty(i->mem))
+        if (!v2f64 || (is_vec_ty(i->ty) && i->ty != Ty::V2F64) || (is_vec_ty(i->mem) && i->mem != Ty::V2F64))
+            return false;
     return i->op != Op::Syscall || asm_kind(i) == AsmOp::AtomicLoad || asm_kind(i) == AsmOp::AtomicStore;
 }
 constexpr usize max_body_x8 = 5;
@@ -73,7 +76,7 @@ constexpr usize max_body = 24;
 
 class Unroller {
    public:
-    explicit Unroller(Function& f) : f_(f) {}
+    explicit Unroller(Function& f, bool v2f64 = false) : f_(f), v2f64_(v2f64) {}
 
     bool run() {
         bool changed = false;
@@ -86,6 +89,7 @@ class Unroller {
    private:
     Function& f_;
     IRBuilder ib_{f_};
+    bool v2f64_ = false;
     bool in_rpo_ = false;
     usize at_ = 0;
     UseLists uses_;
@@ -266,7 +270,7 @@ class Unroller {
 
     bool try_counted(Block* b) {
         CountedLoop c;
-        if (!counted_loop(b, c)) return false;
+        if (!counted_loop(b, c, counted_cmps, !v2f64_)) return false;
         Inst* t = b->terminator();
         Block* exit = c.exit;
         usize back = c.back_idx, pre_idx = c.pre_idx;
@@ -280,18 +284,22 @@ class Unroller {
         Ty iv_ty = next->ty;
         usize n = 0;
         Vec<Inst*> phis;
+        bool has_vfma = false;
         for (Inst* i : b->insts) {
             if (i->op == Op::Phi) {
                 phis.push_back(i);
                 continue;
             }
-            if (!unrollable(i)) return false;
-            n += !(i->op == Op::Select && recurrent_select(i));
+            if (!unrollable(i, v2f64_)) return false;
+            has_vfma |= i->op == Op::FFma && i->ty == Ty::V2F64;
+            n += !(i->op == Op::Select && recurrent_select(i)) && !(v2f64_ && i->op == Op::Splat && i->ty == Ty::V2F64);
         }
+        if (v2f64_ && !has_vfma) return false;
         usize rotated = 0;
         for (Inst* p : phis) rotated += p->ops.size() == 2 && p->ops[back]->op == Op::Phi && p->ops[back]->block == b;
         bool rotation = rotated >= 3 && n <= 2 * max_body + 3;
-        if (n > max_body + 3 && !rotation) return false;
+        usize limit = v2f64_ ? 36 : max_body + 3;
+        if (n > limit && !rotation) return false;
         auto outer_counter = [&](const Inst* s) {
             if (s->op == Op::Add && s->ops[1]->is_const()) s = s->ops[0];
             return s->op == Op::Phi && s->block != b && any_of(s->ops, [&](const Inst* o) {
@@ -347,7 +355,7 @@ class Unroller {
         Inst* s64 = iv_ty == Ty::I64 || uns || counts_down_by_one ? start : gb.make(Op::SExt, Ty::I64, {start});
         Inst* trip = counts_down_by_one ? gb.make(Op::Sub, iv_ty, {start, bound})
                           : gb.make(Op::Sub, uns ? iv_ty : Ty::I64, {b64, s64});
-        int factor = n <= max_body_x8 ? 2 * base_unroll_factor : n <= max_body_x4 || rotation ? base_unroll_factor : 2;
+        int factor = v2f64_ ? 4 : n <= max_body_x8 ? 2 * base_unroll_factor : n <= max_body_x4 || rotation ? base_unroll_factor : 2;
         Inst* enough;
         if (counts_down_by_one) {
             enough = gb.make(Op::Uge, Ty::I32, {trip, ib_.entry_const(iv_ty, factor)});
@@ -1976,6 +1984,11 @@ int unroll_loops(Function& f, void (*fold_copies)(Function&)) {
     bool changed = merged;
     changed |= Unroller(f).run();
     return full ? 2 : changed;
+}
+
+bool unroll_v2f64_loops(Function& f) {
+    if (!has_back_edge(f)) return false;
+    return Unroller(f, true).run();
 }
 
 }

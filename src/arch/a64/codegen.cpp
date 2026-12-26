@@ -615,6 +615,16 @@ class FuncGen : public FuncAlloc<FuncGen> {
                                          && skip_[u->ops[u->ops[0] == i]->id] != Fold::Fused));
                          }))
                     fold_reader(i, Fold::Fused);
+                else if (optimized_ && i->op == Op::Splat && i->ty == Ty::V2F64 && i->imm == 0 && !users.empty()
+                         && !i->ops[0]->is_const(0) && i->ops[0]->ty == Ty::F64
+                         && std::ranges::all_of(users, [&](Inst* u) {
+                             if (u->ty != Ty::V2F64 || (u->op != Op::FFma && u->op != Op::FMul)) return false;
+                             if (u->op == Op::FFma && u->ops[2] == i) return false;
+                             if (u->ops[0] == i && u->ops[1] == i) return false;
+                             Inst* other = u->ops[0] == i ? u->ops[1] : u->ops[0];
+                             return skip_[other->id] != Fold::Operand;
+                         }))
+                    fold_reader(i, Fold::Operand);
             }
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
@@ -1865,11 +1875,24 @@ class FuncGen : public FuncAlloc<FuncGen> {
             a_.ins(vdup_lane0(dbl, d, F(x, FS1)));
         } else if (i->op == Op::Copy || i->op == Op::Bitcast) {
             if (u32 r = F(x, FS0); r != d) a_.ins(vmov(d, r));
+        } else if (i->ty == Ty::V2F64 && i->op == Op::FMul
+                   && (skip_[x->id] == Fold::Operand || skip_[i->ops[1]->id] == Fold::Operand)) {
+            Inst* vn = skip_[x->id] == Fold::Operand ? i->ops[1] : x;
+            Inst* sm = (skip_[x->id] == Fold::Operand ? x : i->ops[1])->ops[0];
+            u32 a = F(vn, FS0), b = F(sm, FS1);
+            a_.ins(vfmul_lane(d, a, b, 0));
         } else if (lanes && i->op >= Op::FAdd && i->op <= Op::FDiv) {
             u32 a = F(x, FS0), b = F(i->ops[1], FS1);
             a_.ins(vop3(ops[int(i->op) - int(Op::FAdd)], dbl, d, a, b));
         } else if (lanes && i->op == Op::FSqrt) {
             a_.ins(vfsqrt(dbl, d, F(x, FS0)));
+        } else if (lanes && i->op == Op::FAbs) {
+            a_.ins(vfabs(dbl, d, F(x, FS0)));
+        } else if (lanes && i->op == Op::FNeg) {
+            a_.ins(vfneg(dbl, d, F(x, FS0)));
+        } else if (lanes && (i->op == Op::FMin || i->op == Op::FMax)) {
+            u32 a = F(x, FS0), b = F(i->ops[1], FS1);
+            a_.ins(i->op == Op::FMin ? vfminnm(dbl, d, a, b) : vfmaxnm(dbl, d, a, b));
         } else if (i->op == Op::VPack && i->ty == Ty::V2F64) {
             u32 a = F(x, FS0), b = F(i->ops[1], FS1);
             if (d == b && d != a) {
@@ -1879,15 +1902,22 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (d != a) a_.ins(fp_unary(FpUnary::Mov, 1, d, a));
             a_.ins(vins_d1_v(d, b));
         } else if (lanes && i->op == Op::FFma) {
-            u32 a = F(x, FS0), b = F(i->ops[1], FS1), c = F(i->ops[2], FS2);
+            bool lane_fma = i->ty == Ty::V2F64
+                && (skip_[x->id] == Fold::Operand || skip_[i->ops[1]->id] == Fold::Operand);
+            Inst* va = lane_fma && skip_[x->id] == Fold::Operand ? i->ops[1] : x;
+            Inst* vb = lane_fma ? (skip_[x->id] == Fold::Operand ? x : i->ops[1])->ops[0] : i->ops[1];
+            u32 a = F(va, FS0), b = F(vb, FS1), c = F(i->ops[2], FS2);
+            auto emit_fma = [&](u32 dst) {
+                a_.ins(lane_fma ? vfmla_lane(dst, a, b, 0) : vfmla(dbl, dst, a, b));
+            };
             if (d == c) {
-                a_.ins(vfmla(dbl, d, a, b));
+                emit_fma(d);
             } else if (d != a && d != b) {
                 a_.ins(vmov(d, c));
-                a_.ins(vfmla(dbl, d, a, b));
+                emit_fma(d);
             } else {
                 if (c != FS2) a_.ins(vmov(FS2, c));
-                a_.ins(vfmla(dbl, FS2, a, b));
+                emit_fma(FS2);
                 a_.ins(vmov(d, FS2));
             }
         } else {

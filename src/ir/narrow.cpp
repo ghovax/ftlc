@@ -334,7 +334,8 @@ bool float_phi_webs(Function& f) {
             i32 w = web[i->ops[k]];
             if (w < 0 || i->op == Op::Phi) continue;
             if (i->op == Op::Bitcast && i->ty == Ty::F64) cast_of[i] = root(w);
-            else if (!(i->op == Op::Store && k == 1 && i->mem == Ty::I64)) bad[root(w)] = 1;
+            else if (i->op == Op::Store && k == 1 && i->mem == Ty::I64) pays[root(w)] |= 2;
+            else bad[root(w)] = 1;
         }
     for (Inst* i : insts_of(f))
         if (arith(i))

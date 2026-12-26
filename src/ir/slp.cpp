@@ -32,7 +32,7 @@ struct Node {
     Inst* anchor = nullptr;
     Block* blk = nullptr;
     Inst* vec = nullptr;
-    enum Kind : u8 { Load, Const, Splat, Bin, Fma, Shift, Rot, MulLo, Perm, Gather, Phi, Have } kind;
+    enum Kind : u8 { Load, Const, Splat, Bin, Unary, Fma, Shift, Rot, MulLo, Perm, Gather, Phi, Have } kind;
     u8 where = 0;
 };
 
@@ -334,9 +334,18 @@ class Pass {
             case Op::FSub:
             case Op::FMul:
             case Op::FDiv:
-                if (!pairs_) return gather(n, l, use);
+            case Op::FMin:
+            case Op::FMax:
+                if (!pairs_ || !target_vector_op(op, vt_, lane_)) return gather(n, l, use);
                 operands(l, false);
                 n.kind = Node::Bin;
+                break;
+            case Op::FSqrt:
+            case Op::FAbs:
+            case Op::FNeg:
+                if (!pairs_ || !target_vector_op(op, vt_, lane_)) return gather(n, l, use);
+                for (int k = 0; k < lanes_; ++k) x[k] = l[k]->ops[0];
+                n.kind = Node::Unary;
                 break;
             case Op::FFma:
                 if (!pairs_ || !(fma_of(m_.isa, f_) || target_fma_is_baseline)) return gather(n, l, use);
@@ -667,6 +676,9 @@ class Pass {
                          vt_, {a, c}, n.anchor, n.blk);
                 if (n.lane[0]->op == Op::Mul) v->imm = x86_vop_pmull(false, false);
                 break;
+            case Node::Unary:
+                v = make(n.lane[0]->op, vt_, {a}, n.anchor, n.blk);
+                break;
             case Node::Fma:
                 v = make(Op::FFma, vt_, {a, c, d}, n.anchor, n.blk);
                 break;
@@ -899,7 +911,11 @@ class Pass {
         for (const Node& n : nodes_) {
             if (n.kind == Node::Gather) ok &= member(n.lane[0]) == 0 && member(n.lane[1]) == 0;
             bool out = (n.blk ? n.blk : b_)->loop_depth < b_->loop_depth;
-            gain += n.kind == Node::Bin ? (n.lane[0]->op == Op::FDiv ? 6 : 2) : n.kind == Node::Fma ? 4 : n.kind == Node::Load || n.kind == Node::Phi ? 2 : 0;
+            gain += n.kind == Node::Bin   ? (n.lane[0]->op == Op::FDiv ? 6 : 2)
+                  : n.kind == Node::Unary ? (n.lane[0]->op == Op::FSqrt ? 6 : 2)
+                  : n.kind == Node::Fma   ? 4
+                  : n.kind == Node::Load || n.kind == Node::Phi ? 2
+                                          : 0;
             gain -= out ? 0 : n.kind == Node::Gather ? 3 : n.kind == Node::Splat && !splat_[n.lane[0]->id] ? 2 : 0;
         }
         ok = ok && plan_extracts(ex, &cost) && gain > cost;
@@ -1024,13 +1040,21 @@ class Pass {
                 ss.push_back({i, addr_of(i->ops[0])});
         stable_sort(ss, [](const S& x, const S& y) { return addr_less(x.a, y.a); });
         if (pairs_) {
-            for (usize k = 0; k + 1 < ss.size(); ++k) {
-                if (!ss[k].a.ok || !ss[k + 1].a.same_terms(ss[k].a) || ss[k + 1].a.off != ss[k].a.off + 8) continue;
-                Array<Inst*, 4> g = {ss[k].st, ss[k + 1].st, nullptr, nullptr};
+            auto try_pair = [&](Inst* s0, Inst* s1) {
+                Array<Inst*, 4> g = {s0, s1, nullptr, nullptr};
                 i32 lo, hi;
                 span(g.data(), lo, hi);
                 Inst* vals[4] = {g[0]->ops[1], g[1]->ops[1]};
-                if (!clash(lo, hi, g) && tree(vals, &g)) return true;
+                return !clash(lo, hi, g) && tree(vals, &g);
+            };
+            for (usize k = 0; k + 1 < ss.size(); ++k) {
+                if (ss[k].a.ok && ss[k + 1].a.ok && ss[k + 1].a.same_terms(ss[k].a) && ss[k + 1].a.off == ss[k].a.off + 8) {
+                    if (try_pair(ss[k].st, ss[k + 1].st)) return true;
+                    continue;
+                }
+                if (!ss[k].a.ok)
+                    for (usize j = 0; j < ss.size(); ++j)
+                        if (j != k && adjacent(ss[k].st, ss[j].st) && try_pair(ss[k].st, ss[j].st)) return true;
             }
             return false;
         }
