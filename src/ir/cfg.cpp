@@ -120,6 +120,7 @@ Inst* clone_inst(Function& f, const Inst* i) {
     std::memcpy(static_cast<void*>(c), static_cast<const void*>(i), head);
     c->dead = false;
     c->imm = i->imm;
+    c->func_addr = i->func_addr;
     return c;
 }
 

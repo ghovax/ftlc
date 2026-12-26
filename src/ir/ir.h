@@ -180,7 +180,8 @@ struct alignas(64) Inst {
     bool crossing : 1 = false;
     bool int_addr : 1 = false;
     bool call_copy : 1 = false;
-    bool spare : 2 = false;
+    bool func_addr : 1 = false;
+    bool spare : 1 = false;
     bool fresh = false;
     bool lifetime = false;
     u8 tbaa = 0;

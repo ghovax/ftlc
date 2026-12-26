@@ -274,6 +274,14 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
                     break;
                 }
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
+        if (target_os_macos && native_libc && !f->body) {
+            Expr* u = args[i];
+            while (u && u->kind == ExprKind::Cast) u = u->a;
+            if (u && u->kind == ExprKind::Int && u->ty && u->ty->kind == TypeKind::Ptr && u->ty->base
+                && u->ty->base->kind == TypeKind::Func && u->ival >= first_func_id
+                && usize(u->ival - first_func_id) < func_by_id_.size())
+                u->fn = func_by_id_[usize(u->ival - first_func_id)];
+        }
     }
     if (packs_varargs(f) && !unevaluated() && !(target_os_macos && native_libc && !f->body)) args = pack_varargs(std::move(args), ps.size(), loc);
     if (e->b && !temps_.empty()) {

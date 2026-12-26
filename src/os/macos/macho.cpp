@@ -155,7 +155,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     Vec<Import> imports;
     UnorderedMap<const Function*, usize> import_index;
     for (const Reloc& r : img.relocs) {
-        if (r.kind != RelocKind::A64Call26) live(r.is_string, r.index);
+        if (r.kind != RelocKind::A64Call26) { if (!r.func) live(r.is_string, r.index); }
         else if (auto it = m.host_imports.find(r.func); r.func->text_pos < 0
                  && (it != m.host_imports.end() || target_host_function(r.func->name))
                  && import_index.try_emplace(r.func, imports.size()).second) {
@@ -288,7 +288,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         u64 pc = text_addr + r.at;
         u64 addr = r.kind == RelocKind::A64Call26
             ? 0
-            : (r.is_string ? str_addr : glob_addr)[r.index] + u64(r.addend);
+            : r.func ? (r.func->text_pos >= 0 ? text_addr + u64(r.func->text_pos) : 0)
+                     : (r.is_string ? str_addr : glob_addr)[r.index] + u64(r.addend);
         switch (r.kind) {
             case RelocKind::A64Call26: {
                 auto it = import_index.find(r.func);

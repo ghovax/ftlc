@@ -2586,7 +2586,7 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
             for (Function* g : callees[it->second]) visit(g);
         } else {
             for (Inst* i : insts_of(*f))
-                if (i->op == Op::Call) visit(i->callee);
+                if (i->op == Op::Call || (i->op == Op::GlobalAddr && i->func_addr)) visit(i->callee);
         }
     }
     if (m.asm_fixes) {

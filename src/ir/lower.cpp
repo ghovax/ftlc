@@ -3040,7 +3040,23 @@ class Lowerer {
                 }
                 for (usize ai = 0; ai < args.size(); ++ai) {
                     Expr* a = args[ai];
-                    Inst* v = early.empty() ? value(a) : early[ai];
+                    Func* host_fn = nullptr;
+                    if (target_os_macos && native_libc && !e->fn->body && early.empty()) {
+                        Expr* u = a;
+                        while (u && u->kind == ExprKind::Cast) u = u->a;
+                        if (u && u->kind == ExprKind::Int && u->fn && u->fn->body) host_fn = u->fn;
+                    }
+                    Inst* v = nullptr;
+                    if (host_fn) {
+                        Function* target = func_of(host_fn);
+                        f_->fnptr_table.push_back(target);
+                        Inst* g = emit(Op::GlobalAddr, Ty::I64);
+                        g->func_addr = true;
+                        g->callee = target;
+                        v = g;
+                    } else {
+                        v = early.empty() ? value(a) : early[ai];
+                    }
                     if (atomic_word_struct(a->ty) && a->kind != ExprKind::Call) v = atomic_struct_copy(a->ty, v);
                     usize k = c->ops.size();
                     if (k == 0 && checked && callee->reg_ret && !fresh_temporary(a)) {
