@@ -158,14 +158,23 @@ class FuncGen : public FuncAlloc<FuncGen> {
             else if (reads_operands(s)) for_each_use_by(o, fn);
         }
     }
-    static bool calls(const Inst* i) {
-        return i->op == Op::Call || i->op == Op::Syscall || (i->op == Op::MemCopy && i->imm >= 128);
+    static bool is_inline_memcpy(const Inst* i) {
+        return i->op == Op::Call && i->callee && !i->callee->user_body && i->ops.size() == 3
+            && i->callee->params.size() == 3 && i->callee->name == "memcpy"
+            && !in_v(i->ops[0]->ty) && !in_v(i->ops[1]->ty) && !in_v(i->ops[2]->ty);
     }
-    static bool fixed_reg_op(Op op) { return op == Op::Call || op == Op::Syscall || op == Op::MemCopy; }
+    static bool is_inline_memset(const Inst* i) {
+        return i->op == Op::Call && i->callee && !i->callee->user_body && i->ops.size() == 3
+            && i->callee->params.size() == 3 && i->callee->name == "memset"
+            && !in_v(i->ops[0]->ty) && !in_v(i->ops[1]->ty) && !in_v(i->ops[2]->ty);
+    }
+    static bool is_inline_mem_call(const Inst* i) { return is_inline_memcpy(i) || is_inline_memset(i); }
+    static bool calls(const Inst* i) {
+        return (i->op == Op::Call && !is_inline_mem_call(i)) || i->op == Op::Syscall;
+    }
+    static bool fixed_reg_op(Op op) { return op == Op::Call || op == Op::Syscall; }
     RegMask allowed_regs(Ty t, const RegMask* cls) const {
-        if (is_vec_ty(t))
-            return has_any_call_ ? (cls[RegisterFile::Float] & ~(RegMask{0xFF} << (V + 8))) : cls[RegisterFile::Float];
-        return is_fp(t) ? cls[RegisterFile::Float] : cls[RegisterFile::Int];
+        return in_v(t) ? cls[RegisterFile::Float] : cls[RegisterFile::Int];
     }
     static bool cheap_remat(const Inst* o) {
         if (o->op != Op::Const) return false;
@@ -181,6 +190,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
             iv.add_hint(i->ops[0]->id);
         if (i->op == Op::FFma && is_vec_ty(i->ty) && !folded(i->ops[2]->id))
             iv.add_hint(i->ops[2]->id);
+        if ((i->op == Op::FAdd || i->op == Op::FSub) && is_vec_ty(i->ty)) {
+            if (skip_[i->ops[0]->id] == Fold::Operand && i->ops[0]->op == Op::FMul && !folded(i->ops[1]->id))
+                iv.add_hint(i->ops[1]->id);
+            else if (skip_[i->ops[1]->id] == Fold::Operand && i->ops[1]->op == Op::FMul && !folded(i->ops[0]->id))
+                iv.add_hint(i->ops[0]->id);
+        }
         if (calls(i) && i->op != Op::MemCopy) iv.fixed_hint = i8(is_fp(i->ty) ? V : 0);
         if (i->op == Op::CallHi) iv.fixed_hint = i8(result_reg(i->ops[0], i));
     }
@@ -190,7 +205,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         };
         if (i->op == Op::Ret)
             for (usize k = 0; k < i->ops.size() && k < 2; ++k) hint(i->ops[k], result_reg(i->ops[0], k ? i->ops[1] : nullptr));
-        if (i->op == Op::Call) {
+        if (i->op == Op::Call && !is_inline_mem_call(i)) {
             u32 n[3] = {};
             for (usize k = 0; k < i->ops.size(); ++k) {
                 Inst* o = i->ops[k];
@@ -242,7 +257,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static bool table_touch(const Block*) { return false; }
     static constexpr bool follow_outer_part = true;
     static bool rematerializable(const Inst* i) {
-        return i->op == Op::Const || i->op == Op::FConst || i->op == Op::GlobalAddr || i->op == Op::StrAddr;
+        if (i->op == Op::Const || i->op == Op::FConst || i->op == Op::GlobalAddr || i->op == Op::StrAddr) return true;
+        if (i->op == Op::Splat && i->ty == Ty::V2F64 && i->imm == 0
+            && (i->ops[0]->is_const(0) || i->ops[0]->op == Op::FConst))
+            return true;
+        return false;
     }
     enum RematKind : u8 { RematValue = 1, RematChild = 2 };
     void finish_allocation() {
@@ -313,7 +332,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     Vec<const Inst*> save_vals_;
 
     bool tail_call(const Inst* c) const {
-        if (c->op != Op::Call || !may_tail_ || !c->block) return false;
+        if (c->op != Op::Call || is_inline_mem_call(c) || !may_tail_ || !c->block) return false;
         const Vec<Inst*>& v = c->block->insts;
         usize k = v.size();
         while (k > 0 && v[k - 1]->dead) --k;
@@ -344,7 +363,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         for (Inst* i : insts_of(f_)) {
             if (i->dead) continue;
             if (calls(i)) has_any_call_ = true;
-            if (i->op == Op::Call && !tail_call(i)) has_call_ = true;
+            if (i->op == Op::Call && !tail_call(i) && !is_inline_mem_call(i)) has_call_ = true;
         }
     }
     bool stack_params() { return frame_facts(), stack_params_; }
@@ -783,8 +802,79 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     && (i->ops[0]->op == Op::SExt || i->ops[0]->op == Op::ZExt) && sole_use(i->ops[0], b))
                     fold_reader(i->ops[0], Fold::Operand);
             }
+        if (optimized_) {
+            // Pairwise horizontal reduction: FAdd/FMax/FMin(VLane(v,0), VLane(v,1)) -> faddp/fmaxnmp/fminnmp
+            for (Block* b : f_.blocks)
+                for (Inst* i : b->insts) {
+                    if (i->dead || skip_[i->id] != Fold::None || i->ty != Ty::F64) continue;
+                    if (i->op != Op::FAdd && i->op != Op::FMax && i->op != Op::FMin) continue;
+                    Inst* l0 = i->ops[0];
+                    Inst* l1 = i->ops[1];
+                    if (l0 != l1 && l0->op == Op::VLane && l1->op == Op::VLane
+                        && l0->ops[0] == l1->ops[0] && l0->ops[0]->ty == Ty::V2F64
+                        && ((l0->imm == 0 && l1->imm == 1) || (l0->imm == 1 && l1->imm == 0))
+                        && sole_use(l0, b) && sole_use(l1, b)) {
+                        fold_reader(l0, Fold::Operand);
+                        fold_reader(l1, Fold::Operand);
+                    } else if (i->op == Op::FAdd) {
+                        // Chained left-associated horizontal sum: (acc + v[0]) + v[1] -> acc + faddp.2d(v)
+                        for (int s = 0; s < 2; ++s) {
+                            Inst* a1 = i->ops[s];
+                            Inst* l1c = i->ops[1 - s];
+                            if (a1->op != Op::FAdd || a1->ty != Ty::F64 || !sole_use(a1, b)
+                                || l1c->op != Op::VLane || l1c->ops[0]->ty != Ty::V2F64 || !sole_use(l1c, b))
+                                continue;
+                            for (int t = 0; t < 2; ++t) {
+                                Inst* l0c = a1->ops[t];
+                                if (l0c != l1c && l0c->op == Op::VLane && l0c->ops[0] == l1c->ops[0]
+                                    && ((l0c->imm == 0 && l1c->imm == 1) || (l0c->imm == 1 && l1c->imm == 0))
+                                    && sole_use(l0c, b)) {
+                                    fold_reader(a1, Fold::Operand);
+                                    fold_reader(l0c, Fold::Operand);
+                                    fold_reader(l1c, Fold::Operand);
+                                    break;
+                                }
+                            }
+                            if (skip_[a1->id] == Fold::Operand) break;
+                        }
+                    }
+                }
+            // FP-contract FMA fusion: single-use FMul into FAdd/FSub -> fmadd/fmsub & fmla.2d/fmls.2d
+            for (Block* b : f_.blocks)
+                for (Inst* i : b->insts) {
+                    if (i->dead || i->op != Op::FMul || !sole_use(i, b)) continue;
+                    if (i->ty != Ty::F64 && i->ty != Ty::F32 && i->ty != Ty::V2F64) continue;
+                    Inst* u = uses_[i->id][0];
+                    if (u->block != b || u->ty != i->ty || skip_[u->id] != Fold::None || u->ops.size() != 2
+                        || u->ops[0] == u->ops[1])
+                        continue;
+                    bool is_add = u->op == Op::FAdd;
+                    bool is_sub = u->op == Op::FSub && u->ops[1] == i;
+                    if (!is_add && !is_sub) continue;
+                    Inst* other = u->ops[0] == i ? u->ops[1] : u->ops[0];
+                    if (skip_[other->id] == Fold::Operand) continue;
+                    fold_reader(i, Fold::Operand);
+                }
+        }
         compute_positions();
         build_intervals(compute_live_out());
+        // AAPCS64: upper 64 bits of v8..v15 are caller-saved; only ban v8..v15 on vectors that actually cross a call
+        if (!call_positions_.empty()) {
+            const RegMask vec_call_mask = ~(RegMask{0xFF} << (V + 8));
+            for (Block* b : f_.blocks)
+                for (Inst* i : b->insts) {
+                    if (i->dead || !is_vec_ty(i->ty) || skip_[i->id] != Fold::None) continue;
+                    LiveInterval& iv = intervals_[i->id];
+                    if (iv.ranges.empty()) continue;
+                    for (const LiveRange& r : iv.ranges) {
+                        auto it = std::lower_bound(call_positions_.begin(), call_positions_.end(), r.from);
+                        if (it != call_positions_.end() && *it < r.to) {
+                            iv.allowed &= vec_call_mask;
+                            break;
+                        }
+                    }
+                }
+        }
     }
 
     void layout_frame() {
@@ -792,7 +882,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         frame_facts();
         for (Inst* i : insts_of(f_)) {
             if (i->dead) continue;
-            if (i->op == Op::Call) {
+            if (i->op == Op::Call && !is_inline_mem_call(i)) {
                 u32 n[3] = {};
                 for (usize k = 0; k < i->ops.size(); ++k) next_call_arg(i, k, is_fp(i->ops[k]->ty), n);
                 out_area = max<u64>(out_area, 8 * n[2]);
@@ -990,6 +1080,31 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return scratch;
     }
     u32 F(const Inst* v, u32 scratch) {
+        if (skip_[v->id] == Fold::Remat) {
+            if (v->op == Op::Splat && v->ty == Ty::V2F64 && v->imm == 0) {
+                if (v->ops[0]->is_const(0)) {
+                    a_.ins(vmovi_zero(scratch));
+                    return scratch;
+                }
+                if (v->ops[0]->op == Op::FConst) {
+                    u64 bits = fp_bits(v->ops[0]->fimm, false);
+                    if (i32 k = fp_imm8(bits, true); k >= 0) a_.ins(fmov_imm(1, scratch, u32(k)));
+                    else {
+                        if (bits) a_.mov_imm(1, S2, bits);
+                        a_.ins(fmov_from_gpr(1, scratch, bits ? S2 : ZR));
+                    }
+                    a_.ins(vdup_lane0(1, scratch, scratch));
+                    return scratch;
+                }
+            }
+            if (v->op == Op::FConst) {
+                u64 bits = fp_bits(v->fimm, v->ty == Ty::F32);
+                if (i32 k = fp_imm8(bits, v->ty != Ty::F32); k >= 0) {
+                    a_.ins(fmov_imm(v->ty != Ty::F32, scratch, u32(k)));
+                    return scratch;
+                }
+            }
+        }
         i32 l = loc_of(v);
         if (l >= V) return u32(l - V);
         if (is_slot(l)) {
@@ -1615,46 +1730,186 @@ class FuncGen : public FuncAlloc<FuncGen> {
         u32 r = R(v, S0);
         access(log2_size(mem), 0, false, r, address(i->ops[0]));
     }
-    void mem_copy(Inst* i) {
-        i64 n = i->imm;
-        u32 dst, src;
+    void emit_const_copy(u32 dst, u32 src, i64 n) {
+        if (n <= 0) return;
         if (n >= 128) {
-            Vec<PMove> moves = {{static_cast<i32>(T0), loc_of(i->ops[0]), i->ops[0]},
-                                {static_cast<i32>(T1), loc_of(i->ops[1]), i->ops[1]}};
-            parallel(moves);
-            a_.mov_imm(1, 12, u64(n / 32));
+            if (dst != S0) a_.ins(mov_reg(1, S0, dst));
+            if (src != S1) a_.ins(mov_reg(1, S1, src));
+            a_.mov_imm(1, S2, u64(n / 32));
             usize loop = a_.pos();
-            a_.ins(ldstp_q(true, 1, FS0, FS1, T1, 32));
-            a_.ins(ldstp_q(false, 1, FS0, FS1, T0, 32));
-            a_.ins(subs_imm(1, 12, 12, 1));
+            a_.ins(ldstp_q(true, 1, FS0, FS1, S1, 32));
+            a_.ins(ldstp_q(false, 1, FS0, FS1, S0, 32));
+            a_.ins(subs_imm(1, S2, S2, 1));
             a_.ins(b_cond(NE, i64(loop) - i64(a_.pos())));
             n %= 32;
-            dst = T0, src = T1;
-        } else {
-            dst = Rn(i->ops[0], S1), src = Rn(i->ops[1], S2);
+            dst = S0, src = S1;
         }
         i64 o = 0;
         for (; o + 32 <= n; o += 32) {
             a_.ins(ldstp_q(true, 2, FS0, FS1, src, i32(o)));
             a_.ins(ldstp_q(false, 2, FS0, FS1, dst, i32(o)));
         }
-        if (o + 16 <= n) {
+        i64 rem = n - o;
+        if (rem >= 16) {
             a_.ins(ldst_uimm(4, 1, true, FS0, src, u32(o)));
             a_.ins(ldst_uimm(4, 0, true, FS0, dst, u32(o)));
-            o += 16;
+            if (rem > 16) {
+                mem_access(4, 1, true, FS1, src, n - 16);
+                mem_access(4, 0, true, FS1, dst, n - 16);
+            }
+            return;
         }
-        for (u32 size = 3;; --size) {
+        if (o > 0 && rem > 0) {
+            mem_access(4, 1, true, FS0, src, n - 16);
+            mem_access(4, 0, true, FS0, dst, n - 16);
+            return;
+        }
+        if (rem >= 8) {
+            mem_access(3, 1, true, FS0, src, 0);
+            mem_access(3, 0, true, FS0, dst, 0);
+            if (rem > 8) {
+                mem_access(3, 1, true, FS1, src, rem - 8);
+                mem_access(3, 0, true, FS1, dst, rem - 8);
+            }
+            return;
+        }
+        if (rem >= 4) {
+            mem_access(2, 1, true, FS0, src, 0);
+            mem_access(2, 0, true, FS0, dst, 0);
+            if (rem > 4) {
+                mem_access(2, 1, true, FS1, src, rem - 4);
+                mem_access(2, 0, true, FS1, dst, rem - 4);
+            }
+            return;
+        }
+        for (u32 size = 1;; --size) {
             i64 w = i64{1} << size;
             for (; o + w <= n; o += w) {
-                mem_access(size, 1, false, S0, src, o);
-                mem_access(size, 0, false, S0, dst, o);
+                mem_access(size, 1, true, FS0, src, o);
+                mem_access(size, 0, true, FS0, dst, o);
             }
             if (size == 0) break;
         }
     }
+    void mem_copy(Inst* i) {
+        u32 dst = Rn(i->ops[0], S0);
+        if (dst != S0) a_.ins(mov_reg(1, S0, dst));
+        u32 src = Rn(i->ops[1], S1);
+        if (src != S1) a_.ins(mov_reg(1, S1, src));
+        emit_const_copy(S0, S1, i->imm);
+    }
+    void emit_inline_memcpy(Inst* i) {
+        u32 dst = Rn(i->ops[0], S0);
+        if (dst != S0) a_.ins(mov_reg(1, S0, dst));
+        i32 dl = (i->ty != Ty::None && live(i)) ? loc_[i->id] : no_loc;
+        if (is_slot(dl)) done(i, S0);
+        u32 src = Rn(i->ops[1], S1);
+        if (src != S1) a_.ins(mov_reg(1, S1, src));
+        if (i->ops[2]->op == Op::Const && i->ops[2]->imm >= 0 && i->ops[2]->imm <= 256) {
+            if (dl >= 0 && dl < V) a_.ins(mov_reg(1, u32(dl), S0));
+            return emit_const_copy(S0, S1, i->ops[2]->imm);
+        }
+        u32 len = R(i->ops[2], S2);
+        if (len != ZR && len != S2) a_.ins(mov_reg(1, S2, len));
+        if (dl >= 0 && dl < V) a_.ins(mov_reg(1, u32(dl), S0));
+        if (len == ZR) return;
+        usize j_zero = a_.pos();
+        a_.ins(cbz(1, S2, 0));
+        a_.ins(cmp_imm(1, S2, 32));
+        usize j_lt32 = a_.pos();
+        a_.ins(b_cond(LO, 0));
+        // >= 32 bytes: 32B ldp/stp q loop + branchless overlapping 32B tail
+        usize loop32 = a_.pos();
+        a_.ins(ldstp_q(true, 1, FS0, FS1, S1, 32));
+        a_.ins(ldstp_q(false, 1, FS0, FS1, S0, 32));
+        a_.ins(sub_imm(1, S2, S2, 32));
+        a_.ins(cmp_imm(1, S2, 32));
+        a_.ins(b_cond(HI, i64(loop32) - i64(a_.pos())));
+        a_.ins(sub_imm(1, S2, S2, 32));
+        a_.ins(add_reg(1, S1, S1, S2));
+        a_.ins(add_reg(1, S0, S0, S2));
+        a_.ins(ldstp_q(true, 2, FS0, FS1, S1, 0));
+        a_.ins(ldstp_q(false, 2, FS0, FS1, S0, 0));
+        usize j_done32 = a_.pos();
+        a_.ins(b(0));
+        a_.set(j_lt32, b_cond(LO, i64(a_.pos()) - i64(j_lt32)));
+        // 16..31 bytes: branchless overlapping 16B head + tail
+        usize j_lt16 = a_.pos();
+        a_.ins(tbz(S2, 4, 0));
+        a_.ins(ldst_uimm(4, 1, true, FS0, S1, 0));
+        a_.ins(ldst_uimm(4, 0, true, FS0, S0, 0));
+        a_.ins(add_reg(1, S1, S1, S2));
+        a_.ins(add_reg(1, S0, S0, S2));
+        a_.ins(ldst_unscaled(4, 1, true, FS1, S1, -16));
+        a_.ins(ldst_unscaled(4, 0, true, FS1, S0, -16));
+        usize j_done16 = a_.pos();
+        a_.ins(b(0));
+        a_.set(j_lt16, tbz(S2, 4, i64(a_.pos()) - i64(j_lt16)));
+        // 8..15 bytes: branchless overlapping 8B head + tail
+        usize j_lt8 = a_.pos();
+        a_.ins(tbz(S2, 3, 0));
+        a_.ins(ldst_uimm(3, 1, true, FS0, S1, 0));
+        a_.ins(ldst_uimm(3, 0, true, FS0, S0, 0));
+        a_.ins(add_reg(1, S1, S1, S2));
+        a_.ins(add_reg(1, S0, S0, S2));
+        a_.ins(ldst_unscaled(3, 1, true, FS1, S1, -8));
+        a_.ins(ldst_unscaled(3, 0, true, FS1, S0, -8));
+        usize j_done8 = a_.pos();
+        a_.ins(b(0));
+        a_.set(j_lt8, tbz(S2, 3, i64(a_.pos()) - i64(j_lt8)));
+        // 1..7 bytes
+        for (u32 bit = 2;; --bit) {
+            u32 w = 1u << bit;
+            a_.ins(tbz(S2, bit, 12));
+            a_.ins(ldst_post(bit, 1, true, FS0, S1, i32(w)));
+            a_.ins(ldst_post(bit, 0, true, FS0, S0, i32(w)));
+            if (bit == 0) break;
+        }
+        usize done_pos = a_.pos();
+        a_.set(j_zero, cbz(1, S2, i64(done_pos) - i64(j_zero)));
+        a_.set(j_done32, b(i64(done_pos) - i64(j_done32)));
+        a_.set(j_done16, b(i64(done_pos) - i64(j_done16)));
+        a_.set(j_done8, b(i64(done_pos) - i64(j_done8)));
+    }
+    void emit_inline_memset(Inst* i) {
+        u32 dst = Rn(i->ops[0], S0);
+        if (dst != S0) a_.ins(mov_reg(1, S0, dst));
+        i32 dl = (i->ty != Ty::None && live(i)) ? loc_[i->id] : no_loc;
+        if (is_slot(dl)) done(i, S0);
+        if (i->ops[1]->is_const(0)) {
+            a_.ins(vmovi_zero(FS0));
+        } else {
+            u32 v = R(i->ops[1], S1);
+            a_.ins(vdup_byte(FS0, v));
+        }
+        u32 len = R(i->ops[2], S2);
+        if (len != ZR && len != S2) a_.ins(mov_reg(1, S2, len));
+        if (dl >= 0 && dl < V) a_.ins(mov_reg(1, u32(dl), S0));
+        if (len == ZR) return;
+        usize j_zero = a_.pos();
+        a_.ins(cbz(1, S2, 0));
+        a_.ins(cmp_imm(1, S2, 32));
+        usize j_lt32 = a_.pos();
+        a_.ins(b_cond(LO, 0));
+        usize loop32 = a_.pos();
+        a_.ins(ldstp_q(false, 1, FS0, FS0, S0, 32));
+        a_.ins(sub_imm(1, S2, S2, 32));
+        a_.ins(cmp_imm(1, S2, 32));
+        a_.ins(b_cond(HS, i64(loop32) - i64(a_.pos())));
+        a_.set(j_lt32, b_cond(LO, i64(a_.pos()) - i64(j_lt32)));
+        for (u32 bit = 4;; --bit) {
+            u32 w = 1u << bit;
+            a_.ins(tbz(S2, bit, 8));
+            a_.ins(ldst_post(bit, 0, true, FS0, S0, i32(w)));
+            if (bit == 0) break;
+        }
+        a_.set(j_zero, cbz(1, S2, i64(a_.pos()) - i64(j_zero)));
+    }
 
     void call(Inst* i) {
         if (!i->callee) fatal("internal: a64: call without a callee in {}", codegen_fn);
+        if (is_inline_memcpy(i)) return emit_inline_memcpy(i);
+        if (is_inline_memset(i)) return emit_inline_memset(i);
         save_before_call(i);
         Vec<PMove> moves;
         u32 n[3] = {};
@@ -1926,6 +2181,37 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (sm->op == Op::VLane && skip_[sm->id] == Fold::Operand) lane = u32(sm->imm), sm = sm->ops[0];
             u32 a = F(vn, FS0), b = F(sm, FS1);
             a_.ins(vfmul_lane(d, a, b, lane));
+        } else if (i->ty == Ty::V2F64 && (i->op == Op::FAdd || i->op == Op::FSub)
+                   && ((skip_[x->id] == Fold::Operand && x->op == Op::FMul)
+                       || (skip_[i->ops[1]->id] == Fold::Operand && i->ops[1]->op == Op::FMul))) {
+            bool m_first = skip_[x->id] == Fold::Operand && x->op == Op::FMul;
+            Inst* m = m_first ? x : i->ops[1];
+            Inst* acc = m_first ? i->ops[1] : x;
+            bool sub = i->op == Op::FSub;
+            Inst* op0 = m->ops[0];
+            Inst* op1 = m->ops[1];
+            bool sp0 = op0->op == Op::Splat && skip_[op0->id] == Fold::Operand;
+            bool sp1 = op1->op == Op::Splat && skip_[op1->id] == Fold::Operand;
+            bool lane_fma = sp0 || sp1;
+            Inst* va = sp0 ? op1 : op0;
+            Inst* vb = lane_fma ? (sp0 ? op0 : op1)->ops[0] : op1;
+            u32 lane = 0;
+            if (lane_fma && vb->op == Op::VLane && skip_[vb->id] == Fold::Operand) lane = u32(vb->imm), vb = vb->ops[0];
+            u32 a = F(va, FS0), b = F(vb, FS1), c = F(acc, FS2);
+            auto emit_fma = [&](u32 dst) {
+                if (sub) a_.ins(lane_fma ? vfmls_lane(dst, a, b, lane) : vfmls(dbl, dst, a, b));
+                else a_.ins(lane_fma ? vfmla_lane(dst, a, b, lane) : vfmla(dbl, dst, a, b));
+            };
+            if (d == c) {
+                emit_fma(d);
+            } else if (d != a && d != b) {
+                a_.ins(vmov(d, c));
+                emit_fma(d);
+            } else {
+                if (c != FS2) a_.ins(vmov(FS2, c));
+                emit_fma(FS2);
+                a_.ins(vmov(d, FS2));
+            }
         } else if (lanes && i->op >= Op::FAdd && i->op <= Op::FDiv) {
             u32 a = F(x, FS0), b = F(i->ops[1], FS1);
             a_.ins(vop3(ops[int(i->op) - int(Op::FAdd)], dbl, d, a, b));
@@ -2042,6 +2328,32 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::FSub:
             case Op::FMul:
             case Op::FDiv: {
+                if (i->op == Op::FAdd && i->ty == Ty::F64 && skip_[x->id] == Fold::Operand && x->op == Op::VLane) {
+                    u32 d = D(i, FS0);
+                    a_.ins(faddp_d(d, F(x->ops[0], FS0)));
+                    return done(i, d);
+                }
+                if (i->op == Op::FAdd && i->ty == Ty::F64
+                    && ((skip_[x->id] == Fold::Operand && x->op == Op::FAdd)
+                        || (skip_[i->ops[1]->id] == Fold::Operand && i->ops[1]->op == Op::FAdd))) {
+                    Inst* a1 = (skip_[x->id] == Fold::Operand && x->op == Op::FAdd) ? x : i->ops[1];
+                    Inst* l1c = (a1 == x) ? i->ops[1] : x;
+                    Inst* acc = (a1->ops[0]->op == Op::VLane && skip_[a1->ops[0]->id] == Fold::Operand) ? a1->ops[1] : a1->ops[0];
+                    u32 d = D(i, FS0), av = F(acc, FS1), vv = F(l1c->ops[0], FS0);
+                    a_.ins(faddp_d(FS2, vv));
+                    a_.ins(fbin(FBin::Add, 1, d, av, FS2));
+                    return done(i, d);
+                }
+                if ((i->op == Op::FAdd || i->op == Op::FSub)
+                    && ((skip_[x->id] == Fold::Operand && x->op == Op::FMul)
+                        || (skip_[i->ops[1]->id] == Fold::Operand && i->ops[1]->op == Op::FMul))) {
+                    bool m_first = skip_[x->id] == Fold::Operand && x->op == Op::FMul;
+                    Inst* m = m_first ? x : i->ops[1];
+                    Inst* acc = m_first ? i->ops[1] : x;
+                    u32 a = F(m->ops[0], FS0), b = F(m->ops[1], FS1), c = F(acc, FS2), d = D(i, FS0);
+                    a_.ins(i->op == Op::FSub ? fmsub(dbl_of(i->ty), d, a, b, c) : fmadd(dbl_of(i->ty), d, a, b, c));
+                    return done(i, d);
+                }
                 u32 d = D(i, FS0), a = F(x, FS0), b = F(i->ops[1], FS1);
                 FBin op = i->op == Op::FAdd ? FBin::Add : i->op == Op::FSub ? FBin::Sub : i->op == Op::FMul ? FBin::Mul : FBin::Div;
                 a_.ins(fbin(op, dbl_of(i->ty), d, a, b));
@@ -2049,6 +2361,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
             }
             case Op::FMin:
             case Op::FMax: {
+                if (i->ty == Ty::F64 && skip_[x->id] == Fold::Operand && x->op == Op::VLane) {
+                    u32 d = D(i, FS0);
+                    a_.ins(i->op == Op::FMin ? fminnmp_d(d, F(x->ops[0], FS0)) : fmaxnmp_d(d, F(x->ops[0], FS0)));
+                    return done(i, d);
+                }
                 u32 d = D(i, FS0), a = F(x, FS0), b = F(i->ops[1], FS1);
                 a_.ins(fcmp(dbl_of(i->ty), a, b));
                 a_.ins(fcsel(dbl_of(i->ty), d, a, b, i->op == Op::FMin ? MI : GT));
@@ -2233,7 +2550,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             mem_hint += (top == 0x3DC00000u || top == 0x3D800000u || top == 0xFD400000u || top == 0xFD000000u
                          || top == 0xF9400000u || top == 0xF9000000u || top == 0xAD400000u || top == 0xAD000000u
                          || top == 0x6D400000u || top == 0x6D000000u || top == 0xA9400000u || top == 0xA9000000u);
-            fp_hint += ((w & 0x9E000000u) == 0x4E000000u || (w & 0xFF200000u) == 0x1F000000u);
+            fp_hint += ((w & 0x5E000000u) == 0x4E000000u || (w & 0xFF200000u) == 0x1F000000u);
         }
         if (mem_hint < 2 && fp_hint < 2) return;
         Vec<u32>& ws = pmr_ws_;
@@ -2498,6 +2815,16 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     if ((a.cls == 4 && (b.cls == 1 || b.cls == 4)) || (b.cls == 4 && a.cls == 1)) return true;
                     return false;
                 };
+                u64 dep_lo[96] = {}, dep_hi[96] = {};
+                for (usize k = 1; k < fn; ++k) {
+                    u64 lo = 0, hi = 0;
+                    for (usize p = 0; p < k; ++p)
+                        if (clash(info[p], info[k])) {
+                            if (p < 64) lo |= u64(1) << p;
+                            else hi |= u64(1) << (p - 64);
+                        }
+                    dep_lo[k] = lo, dep_hi[k] = hi;
+                }
                 Vec<u32>& sched = pmr_sched_;
                 sched.clear();
                 Vec<u8>& done_i = pmr_done_;
@@ -2507,11 +2834,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     usize best = fn;
                     int best_score = -1000;
                     for (usize k = 0; k < fn; ++k) {
-                        if (done_i[k]) continue;
-                        bool ready = true;
-                        for (usize p = 0; p < k; ++p)
-                            if (!done_i[p] && clash(info[p], info[k])) { ready = false; break; }
-                        if (!ready) continue;
+                        if (done_i[k] || dep_lo[k] || dep_hi[k]) continue;
                         int sc = 0;
                         u8 c = info[k].cls;
                         if (c == 1) sc = 30;                                     // hoist loads
@@ -2522,14 +2845,103 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         else if (c == 3) sc = (info[k].vd != last_vd) ? 25 : 15; // interleave FP chains
                         else if (c == 4) sc = 5;                                 // sink stores
                         else sc = 10;                                            // barrier
-                        if (sc > best_score) { best_score = sc; best = k; }
+                        if (sc > best_score) {
+                            best_score = sc;
+                            best = k;
+                            if (sc == 30) break;
+                        }
                     }
                     done_i[best] = 1;
+                    if (best < 64) {
+                        u64 m = ~(u64(1) << best);
+                        for (usize k = best + 1; k < fn; ++k) dep_lo[k] &= m;
+                    } else {
+                        u64 m = ~(u64(1) << (best - 64));
+                        for (usize k = best + 1; k < fn; ++k) dep_hi[k] &= m;
+                    }
                     sched.push_back(fused[best]);
                     if (info[best].cls == 3) last_vd = info[best].vd;
                 }
                 fused.swap(sched);
+                // Post-scheduler adjacent ldp/stp pairing for newly-adjacent hoisted loads/stores
+                sched.clear();
+                for (usize k = 0; k < fused.size(); ++k) {
+                    if (k + 1 < fused.size()) {
+                        MemOp m1 = decode(fused[k]), m2 = decode(fused[k + 1]);
+                        if (m1.kind && m1.kind == m2.kind && m1.rn == m2.rn && m1.off + m1.scale == m2.off) {
+                            bool is_ld = (m1.kind & 1) != 0;
+                            i32 max_off = 63 * m1.scale;
+                            bool ok_pair = m1.off <= max_off && (!is_ld || m1.rt != m2.rt)
+                                && !(m1.kind == 5 && (m1.rt == m1.rn || m2.rt == m1.rn));
+                            if (ok_pair) {
+                                sched.push_back(encode_pair(m1.kind, m1.rt, m2.rt, m1.rn, m1.off));
+                                ++k;
+                                continue;
+                            }
+                        }
+                    }
+                    sched.push_back(fused[k]);
+                }
+                fused.swap(sched);
             }
+        }
+        // H1b: Fold [ldp/stp q [rn, #0]; (ldp/stp q [rn, #32]); ...; add rn, rn, #32/#64]
+        // into post-indexed ldp/stp q [rn], #32 when rn is untouched between them.
+        if (fused.size() >= 2) {
+            Vec<u8> dead_add(fused.size(), 0);
+            for (usize k = 0; k < fused.size(); ++k) {
+                u32 wa = fused[k];
+                if ((wa & 0xFFC00000u) != 0x91000000u) continue;
+                u32 rn = wa & 31u, arn = (wa >> 5) & 31u, aimm = (wa >> 10) & 0xFFFu;
+                if (rn != arn || rn == SP || (aimm != 32 && aimm != 64)) continue;
+                usize p0 = fused.size(), p1 = fused.size();
+                bool ok = true;
+                for (usize j = k; j-- > 0;) {
+                    if (dead_add[j]) continue;
+                    u32 w = fused[j];
+                    u32 top = w & 0xFFC00000u;
+                    bool is_ldstpq = (top == 0xAD400000u || top == 0xAD000000u);
+                    if (is_ldstpq && ((w >> 5) & 31u) == rn) {
+                        u32 imm7 = (w >> 15) & 0x7Fu;
+                        if (aimm == 64 && imm7 == 2 && p1 == fused.size() && p0 == fused.size()) {
+                            p1 = j;
+                            continue;
+                        }
+                        if (imm7 == 0 && p0 == fused.size()) {
+                            p0 = j;
+                            if (aimm == 32 || p1 != fused.size()) break;
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if (top == 0xAD400000u || top == 0xAD000000u || top == 0xAC400000u || top == 0xAC000000u
+                        || top == 0x6D400000u || top == 0x6D000000u
+                        || top == 0x3DC00000u || top == 0x3D800000u || top == 0xFD400000u || top == 0xFD000000u) {
+                        if (((w >> 5) & 31u) == rn) { ok = false; break; }
+                        continue;
+                    }
+                    if ((w & 0x5E000000u) == 0x4E000000u || (w & 0xFF200000u) == 0x1F000000u) continue;
+                    if ((w & 0xFFC00000u) == 0x91000000u) {
+                        u32 rd2 = w & 31u, rn2 = (w >> 5) & 31u;
+                        if (rd2 == rn || rn2 == rn) { ok = false; break; }
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+                if (ok && aimm == 32 && p0 < fused.size()) {
+                    fused[p0] = (fused[p0] & ~0x01BF8000u) | 0x00800000u | (2u << 15);
+                    dead_add[k] = 1;
+                } else if (ok && aimm == 64 && p0 < fused.size() && p1 < fused.size() && p0 < p1) {
+                    fused[p0] = (fused[p0] & ~0x01BF8000u) | 0x00800000u | (2u << 15);
+                    fused[p1] = (fused[p1] & ~0x01BF8000u) | 0x00800000u | (2u << 15);
+                    dead_add[k] = 1;
+                }
+            }
+            usize wr = 0;
+            for (usize k = 0; k < fused.size(); ++k)
+                if (!dead_add[k]) fused[wr++] = fused[k];
+            fused.resize(wr);
         }
         if (fused.size() != n || std::memcmp(a_.code.data() + from, fused.data(), n * 4) != 0) {
             std::memcpy(a_.code.data() + from, fused.data(), fused.size() * 4);

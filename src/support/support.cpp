@@ -476,7 +476,8 @@ void prefault(void* p, usize bytes) {
     usize n = (bytes + block - 1) / block;
     Vec<u32> order = iota_order(n);
     parallel_for(order, bytes / 64 * work_ns, [&](u32 k) {
-        for (usize o = usize{k} * block, e = min(bytes, o + block); o < e; o += 4096) c[o] = 0;
+        constexpr usize pg = target_os_macos && !target_is_x64 ? 16384 : 4096;
+        for (usize o = usize{k} * block, e = min(bytes, o + block); o < e; o += pg) c[o] = 0;
     });
 }
 

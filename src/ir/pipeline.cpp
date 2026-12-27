@@ -223,6 +223,59 @@ bool scalarize_small_locals(Function& f) {
 }
 
 static bool form_fp_abs(Function& f);
+static bool fuse_fp_fma(Function& f) {
+    if (rounding_math) return false;
+    usize n = usize(f.next_id);
+    Vec<u32> uses(n, 0);
+    bool any_mul = false;
+    for (Block* b : f.blocks)
+        for (Inst* i : b->insts) {
+            if (i->op == Op::FMul && (i->ty == Ty::F64 || i->ty == Ty::F32 || i->ty == Ty::V2F64)) any_mul = true;
+            for (Inst* o : i->ops)
+                if (usize(o->id) < n) ++uses[o->id];
+        }
+    if (!any_mul) return false;
+    bool changed = false;
+    for (Block* b : f.blocks) {
+        for (usize k = 0; k < b->insts.size(); ++k) {
+            Inst* i = b->insts[k];
+            if (i->ty != Ty::F64 && i->ty != Ty::F32 && i->ty != Ty::V2F64) continue;
+            if (i->op == Op::FAdd) {
+                int ms = -1;
+                for (int s = 0; s < 2; ++s) {
+                    Inst* o = i->ops[s];
+                    if (o->op == Op::FMul && o->ty == i->ty && o->block == b && usize(o->id) < n && uses[o->id] == 1) {
+                        ms = s;
+                        break;
+                    }
+                }
+                if (ms >= 0) {
+                    Inst* m0 = i->ops[ms];
+                    Inst* acc = i->ops[1 - ms];
+                    i->set_op(Op::FFma);
+                    i->ops = {m0->ops[0], m0->ops[1], acc};
+                    if (i->ty == Ty::V2F64) i->mem = Ty::F64;
+                    uses[m0->id] = 0;
+                    touch(i);
+                    changed = true;
+                }
+            } else if (i->op == Op::FSub) {
+                Inst* m0 = i->ops[1];
+                if (m0->op == Op::FMul && m0->ty == i->ty && m0->block == b && usize(m0->id) < n && uses[m0->id] == 1) {
+                    Inst* acc = i->ops[0];
+                    Inst* neg = IRBuilder(f).at(b, k).make(Op::FNeg, i->ty, {m0->ops[0]});
+                    i->set_op(Op::FFma);
+                    i->ops = {neg, m0->ops[1], acc};
+                    if (i->ty == Ty::V2F64) i->mem = Ty::F64;
+                    uses[m0->id] = 0;
+                    touch(i);
+                    changed = true;
+                }
+            }
+        }
+    }
+    return changed;
+}
 static void checked_dominance(Function& f, [[maybe_unused]] const char* after) {
 #ifdef FTL_CHECKED
     verify(f);
@@ -481,6 +534,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             simplify(f), eliminate_dead_code(f);
         if (float_phi_webs(f)) simplify(f), eliminate_dead_code(f);
         if ((target_has_x86_vector_ops || arch_info.arch == Arch::A64) && slp_vectorize(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp");
+        if (arch_info.arch == Arch::A64 && level >= 3 && has_floats(f) && fuse_fp_fma(f)) eliminate_dead_code(f);
         if (GATED(loops, reduce_counter_products(f))) eliminate_dead_code(f);
         if (GATED(loops, rotate_simple_loops(f))) {
             simplify(f), simplify_cfg(f), eliminate_dead_code(f);
@@ -1091,6 +1145,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
     }
     bool new_noreturn = infer_noreturn(m);
     if (level >= 2 && inline_calls(m)) {
+        m.function_sizes = {};
         mark_allocators();
         fold_unwritten_globals(m);
     }

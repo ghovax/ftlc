@@ -411,7 +411,7 @@ static bool lex_chunked(
     usize size = usize(e - b), chunk_size = 2048;
     if (min_work) {
         if (size < (usize{256} << 10) || jobs() <= 1) return false;
-        chunk_size = usize{128} << 10;
+        chunk_size = max<usize>(usize{128} << 10, size / (usize(jobs()) * 4));
     }
     Vec<const char*> lines;
     Vec<const char*> starts = chunk_starts(b, e, chunk_size, lines);
